@@ -8,7 +8,9 @@ license = "MIT"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
+crossterm = "0.28"
 ctrlc = "3"
+ratatui = "0.29"
 rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }
 symphonia = { version = "0.5", default-features = false, features = ["pcm", "wav", "flac", "ogg", "vorbis"] }

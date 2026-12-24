@@ -1,0 +1,59 @@
+pub mod app;
+pub mod backend;
+pub mod keymap;
+pub mod terminal;
+pub mod theme;
+pub mod ui;
+pub mod widgets;
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyEventKind};
+
+use crate::tui::app::App;
+use crate::tui::backend::PlaybackController;
+use crate::tui::terminal::{TerminalGuard, install_panic_hook};
+
+/// Target render interval (~60 FPS).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Launches the interactive TUI event loop and always restores terminal state on exit or panic.
+pub fn run_tui(controller: PlaybackController, initial_notice: Option<String>) -> io::Result<()> {
+    install_panic_hook();
+    let mut guard = TerminalGuard::enter()?;
+    let mut app = App::new(controller, initial_notice);
+    let mut last_tick = Instant::now();
+
+    while !app.should_quit() {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        app.tick(dt);
+
+        guard.terminal_mut().draw(|frame| ui::render(frame, &app))?;
+
+        let frame_elapsed = last_tick.elapsed();
+        let timeout = FRAME_INTERVAL.saturating_sub(frame_elapsed);
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    app.handle_key(key);
+                }
+                Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {}
+                _ => {}
+            }
+            // Drain any additional queued key events before the next draw for snappy input.
+            while !app.should_quit() && event::poll(Duration::ZERO)? {
+                if let Event::Key(key) = event::read()?
+                    && key.kind != KeyEventKind::Release
+                {
+                    app.handle_key(key);
+                }
+            }
+        }
+    }
+
+    app.controller_mut().stop();
+    Ok(())
+}
