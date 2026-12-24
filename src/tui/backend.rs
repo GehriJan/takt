@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::audio::{AudioEngine, AudioError, AudioStatus, EngineConfig};
-use crate::domain::{Accent, Bar, PlaybackSnapshot, Tempo, VisualClock};
+use crate::domain::{Bar, PlaybackSnapshot, Tempo, VisualClock};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -170,29 +170,6 @@ impl PlaybackController {
 
     pub fn toggle_mute(&mut self) {
         self.set_muted(!self.muted);
-    }
-
-    pub fn set_accent(&mut self, pulse_index: u8, accent: Accent) {
-        self.bar.set_accent(pulse_index, accent);
-        match &mut self.driver {
-            Driver::Audio { engine, .. } => {
-                engine.set_accent(pulse_index, accent);
-            }
-            Driver::Visual(clock) => clock.set_accent(pulse_index, accent),
-        }
-    }
-
-    pub fn change_bar(&mut self, bar: Bar, tempo: Option<Tempo>) {
-        self.bar = bar;
-        if let Some(t) = tempo {
-            self.tempo = t;
-        }
-        match &mut self.driver {
-            Driver::Audio { engine, .. } => {
-                engine.change_bar(bar, tempo);
-            }
-            Driver::Visual(clock) => clock.change_bar(bar, tempo),
-        }
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {

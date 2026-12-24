@@ -43,12 +43,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_interactive(cli: Cli) -> Result<(), String> {
+fn resolve_session(cli: &Cli) -> Result<(EngineConfig, Option<String>), String> {
     let tempo = cli.resolved_tempo();
     let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
-    let notice = if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
+    let swing_notice = if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
         Some(format!(
-            "Swing {} ignored (needs even subdivision)",
+            "Swing {} ignored (needs even subdivision 2, 4, 6, or 8)",
             bar.swing()
         ))
     } else {
@@ -63,6 +63,11 @@ fn run_interactive(cli: Cli) -> Result<(), String> {
         bar,
         mix: cli.resolved_mix(),
     };
+    Ok((cfg, swing_notice))
+}
+
+fn run_interactive(cli: Cli) -> Result<(), String> {
+    let (cfg, notice) = resolve_session(&cli)?;
     let controller = PlaybackController::open(cfg, cli.visual_only).map_err(|e| e.to_string())?;
     run_tui(controller, notice).map_err(|e| format!("terminal error: {e}"))
 }
@@ -104,23 +109,13 @@ fn run_listings(cli: &Cli) -> Result<(), String> {
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
-    let tempo = cli.resolved_tempo();
-    let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
-    if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
-        eprintln!(
-            "takt: swing {} ignored: it needs an even subdivision (2, 4, 6, or 8)",
-            bar.swing()
-        );
+    let (cfg, swing_notice) = resolve_session(&cli)?;
+    let tempo = cfg.tempo;
+    let bar = cfg.bar;
+    if let Some(notice) = swing_notice {
+        eprintln!("takt: {notice}");
     }
 
-    let cfg = EngineConfig {
-        device_name: cli.device.clone(),
-        kit_name: cli.resolved_kit_name().to_owned(),
-        config_dir: config_dir(),
-        tempo,
-        bar,
-        mix: cli.resolved_mix(),
-    };
     let mut engine = AudioEngine::open(cfg).map_err(|e| e.to_string())?;
 
     let running = Arc::new(AtomicBool::new(true));

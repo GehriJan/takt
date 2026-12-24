@@ -27,15 +27,20 @@ pub fn run_tui(controller: PlaybackController, initial_notice: Option<String>) -
 
     while !app.should_quit() {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(last_tick);
+        app.tick(now.saturating_duration_since(last_tick));
         last_tick = now;
-        app.tick(dt);
 
         guard.terminal_mut().draw(|frame| ui::render(frame, &app))?;
 
         let frame_elapsed = last_tick.elapsed();
         let timeout = FRAME_INTERVAL.saturating_sub(frame_elapsed);
         if event::poll(timeout)? {
+            // Advance elapsed to the exact moment the input arrived so Tap Tempo
+            // has sub-millisecond precision instead of 16 ms frame quantization.
+            let event_time = Instant::now();
+            app.tick(event_time.saturating_duration_since(last_tick));
+            last_tick = event_time;
+
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     app.handle_key(key);
@@ -45,6 +50,9 @@ pub fn run_tui(controller: PlaybackController, initial_notice: Option<String>) -
             }
             // Drain any additional queued key events before the next draw for snappy input.
             while !app.should_quit() && event::poll(Duration::ZERO)? {
+                let queued_time = Instant::now();
+                app.tick(queued_time.saturating_duration_since(last_tick));
+                last_tick = queued_time;
                 if let Event::Key(key) = event::read()?
                     && key.kind != KeyEventKind::Release
                 {

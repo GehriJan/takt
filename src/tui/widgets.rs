@@ -289,6 +289,13 @@ pub fn render_pendulum(
     canvas.flush(buf, area, bg_style, fg_style);
 }
 
+/// Shared context for Bar timeline rendering helpers.
+struct TimelineCtx<'a> {
+    bar: &'a Bar,
+    snapshot: &'a PlaybackSnapshot,
+    theme: &'a Theme,
+}
+
 /// Renders the proportional Bar / Beat / Grouping / 4-tier Accent timeline, Subdivision ticks,
 /// and smooth continuous sweep playhead inside `area`.
 pub fn render_bar_timeline(
@@ -302,8 +309,11 @@ pub fn render_bar_timeline(
         return;
     }
 
-    let w = usize::from(area.width);
-    let pulse_count = usize::from(bar.pulse_count().max(1));
+    let ctx = TimelineCtx {
+        bar,
+        snapshot,
+        theme,
+    };
     let has_grouping = !bar.grouping().is_simple();
     let has_subdivision = bar.subdivision().count() > 1;
 
@@ -328,32 +338,32 @@ pub fn render_bar_timeline(
 
     // 1. Optional Grouping bracket header (e.g. "2", "2", "3" for 7/8).
     if show_grouping_row && y < bottom {
-        render_grouping_row(buf, area.x, y, w, bar, snapshot, theme);
+        render_grouping_row(buf, Rect::new(area.x, y, area.width, 1), &ctx);
         y += 1;
     }
 
     // 2. Proportional 4-tier Accent blocks with active highlight and impact flash.
     if y < bottom {
         let block_h = accent_rows.min(bottom - y);
-        render_accent_blocks(buf, area.x, y, w, block_h, bar, snapshot, theme);
+        render_accent_blocks(buf, Rect::new(area.x, y, area.width, block_h), &ctx);
         y += block_h;
     }
 
     // 3. Optional Subdivision markers (including exact swung offbeat positions).
     if show_sub_row && y < bottom {
-        render_subdivision_row(buf, area.x, y, w, bar, snapshot, theme);
+        render_subdivision_row(buf, Rect::new(area.x, y, area.width, 1), &ctx);
         y += 1;
     }
 
     // 4. Smooth continuous sweep playhead across the Bar (always shown).
     if y < bottom {
-        render_sweep_playhead(buf, area.x, y, w, bar, snapshot, theme);
+        render_sweep_playhead(buf, Rect::new(area.x, y, area.width, 1), &ctx);
         y += 1;
     }
 
     // 5. Pulse index labels / playhead caret.
     if show_numbers_row && y < bottom {
-        render_pulse_labels(buf, area.x, y, w, pulse_count, bar, snapshot, theme);
+        render_pulse_labels(buf, Rect::new(area.x, y, area.width, 1), &ctx);
     }
 }
 
@@ -364,24 +374,17 @@ fn pulse_span(pulse_index: usize, pulse_count: usize, width: usize) -> (usize, u
     (x0, x1)
 }
 
-fn render_grouping_row(
-    buf: &mut Buffer,
-    start_x: u16,
-    y: u16,
-    width: usize,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let total_pulses = usize::from(bar.pulse_count().max(1));
-    let active_beat = if snapshot.playing {
-        Some(bar.grouping().beat_position(snapshot.bar_phase).0 as usize)
+fn render_grouping_row(buf: &mut Buffer, row: Rect, ctx: &TimelineCtx<'_>) {
+    let width = usize::from(row.width);
+    let total_pulses = usize::from(ctx.bar.pulse_count().max(1));
+    let active_beat = if ctx.snapshot.playing {
+        Some(ctx.bar.grouping().beat_position(ctx.snapshot.bar_phase).0 as usize)
     } else {
         None
     };
 
     let mut pulse_cursor = 0usize;
-    for (beat_idx, len) in bar.grouping().beat_lengths().enumerate() {
+    for (beat_idx, len) in ctx.bar.grouping().beat_lengths().enumerate() {
         let len_usize = usize::from(len);
         let x0 = (pulse_cursor * width) / total_pulses;
         let x1 = ((pulse_cursor + len_usize) * width) / total_pulses;
@@ -391,10 +394,10 @@ fn render_grouping_row(
         let is_active = active_beat == Some(beat_idx);
         let style = if is_active {
             Style::default()
-                .fg(theme.active_beat)
+                .fg(ctx.theme.active_beat)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.text_muted)
+            Style::default().fg(ctx.theme.text_muted)
         };
 
         if span_w >= 3 {
@@ -411,13 +414,13 @@ fn render_grouping_row(
                 } else {
                     '─'
                 };
-                if let Some(cell) = buf.cell_mut((start_x + x as u16, y)) {
+                if let Some(cell) = buf.cell_mut((row.x + x as u16, row.y)) {
                     cell.set_char(ch).set_style(style);
                 }
             }
             if span_w >= label_w + 2 {
                 for (i, ch) in label.chars().enumerate() {
-                    if let Some(cell) = buf.cell_mut((start_x + (label_start + i) as u16, y)) {
+                    if let Some(cell) = buf.cell_mut((row.x + (label_start + i) as u16, row.y)) {
                         cell.set_char(ch).set_style(style);
                     }
                 }
@@ -425,7 +428,7 @@ fn render_grouping_row(
         } else if span_w >= 1 {
             let text = len.to_string();
             if let Some(ch) = text.chars().next()
-                && let Some(cell) = buf.cell_mut((start_x + x0 as u16, y))
+                && let Some(cell) = buf.cell_mut((row.x + x0 as u16, row.y))
             {
                 cell.set_char(ch).set_style(style);
             }
@@ -435,18 +438,10 @@ fn render_grouping_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_accent_blocks(
-    buf: &mut Buffer,
-    start_x: u16,
-    start_y: u16,
-    width: usize,
-    height: u16,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let pulse_count = usize::from(bar.pulse_count().max(1));
+fn render_accent_blocks(buf: &mut Buffer, area: Rect, ctx: &TimelineCtx<'_>) {
+    let width = usize::from(area.width);
+    let height = area.height;
+    let pulse_count = usize::from(ctx.bar.pulse_count().max(1));
 
     for p in 0..pulse_count {
         let (x0, x1) = pulse_span(p, pulse_count, width);
@@ -458,11 +453,11 @@ fn render_accent_blocks(
             x1
         };
 
-        let accent = bar.accent_at(p as u8);
-        let is_active = snapshot.playing && usize::from(snapshot.pulse_index) == p;
-        let is_flash = is_active && snapshot.pulse_phase < 0.18 && accent.is_audible();
+        let accent = ctx.bar.accent_at(p as u8);
+        let is_active = ctx.snapshot.playing && usize::from(ctx.snapshot.pulse_index) == p;
+        let is_flash = is_active && ctx.snapshot.pulse_phase < 0.18 && accent.is_audible();
 
-        let color = accent_color(accent, is_active, is_flash, theme);
+        let color = accent_color(accent, is_active, is_flash, ctx.theme);
         let mut style = Style::default().fg(color);
         if is_active || accent == Accent::Strong {
             style = style.add_modifier(Modifier::BOLD);
@@ -476,43 +471,55 @@ fn render_accent_blocks(
                 Accent::Mute => '·',
             };
             for x in x0..fill_end {
-                if let Some(cell) = buf.cell_mut((start_x + x as u16, start_y)) {
+                if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y)) {
                     cell.set_char(ch).set_style(style);
                 }
             }
             continue;
         }
 
-        // Multi-row proportional height by Accent tier.
-        let filled_rows: u16 = match accent {
-            Accent::Strong => height,
-            Accent::Medium => (height.saturating_sub(1)).max(1),
-            Accent::Soft => 1,
-            Accent::Mute => 0,
+        // Preserve 4 distinct visual tier heights in both 2-row and 3-row layouts:
+        //   2-row: Strong = █/█ (2.0), Medium = ▄/█ (1.5), Soft =  /█ (1.0), Mute =  /· (0)
+        //   3-row: Strong = 3 full,    Medium = 2 full,    Soft = 1 full,    Mute =  /· (0)
+        let (full_rows, has_half_cap): (u16, bool) = if height == 2 {
+            match accent {
+                Accent::Strong => (2, false),
+                Accent::Medium => (1, true),
+                Accent::Soft => (1, false),
+                Accent::Mute => (0, false),
+            }
+        } else {
+            match accent {
+                Accent::Strong => (height, false),
+                Accent::Medium => (height.saturating_sub(1), false),
+                Accent::Soft => (1, false),
+                Accent::Mute => (0, false),
+            }
         };
 
         for r in 0..height {
-            let py = start_y + r;
+            let py = area.y + r;
             let row_from_bottom = height - 1 - r;
-            let is_filled = row_from_bottom < filled_rows;
 
             for x in x0..fill_end {
-                let (ch, cell_style) = if is_filled {
+                let (ch, cell_style) = if row_from_bottom < full_rows {
                     ('█', style)
+                } else if has_half_cap && row_from_bottom == full_rows {
+                    ('▄', style)
                 } else if row_from_bottom == 0 && accent == Accent::Mute {
                     let mute_color = if is_active {
-                        theme.playhead
+                        ctx.theme.playhead
                     } else {
-                        theme.accent_mute
+                        ctx.theme.accent_mute
                     };
                     ('·', Style::default().fg(mute_color))
-                } else if is_flash && row_from_bottom == filled_rows {
-                    // Subtle top impact halo above Medium/Soft active pulses.
-                    ('▄', Style::default().fg(theme.flash))
+                } else if is_flash && !has_half_cap && row_from_bottom == full_rows {
+                    // Subtle top impact halo above audible pulses that have headroom.
+                    ('▄', Style::default().fg(ctx.theme.flash))
                 } else {
                     continue;
                 };
-                if let Some(cell) = buf.cell_mut((start_x + x as u16, py)) {
+                if let Some(cell) = buf.cell_mut((area.x + x as u16, py)) {
                     cell.set_char(ch).set_style(cell_style);
                 }
             }
@@ -539,61 +546,48 @@ fn accent_color(accent: Accent, is_active: bool, is_flash: bool, theme: &Theme) 
     }
 }
 
-fn render_subdivision_row(
-    buf: &mut Buffer,
-    start_x: u16,
-    y: u16,
-    width: usize,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let pulse_count = usize::from(bar.pulse_count().max(1));
-    let sub_count = bar.subdivision().count();
-    let active_bar_pulses = snapshot.bar_phase * pulse_count as f64;
+fn render_subdivision_row(buf: &mut Buffer, row: Rect, ctx: &TimelineCtx<'_>) {
+    let width = usize::from(row.width);
+    let pulse_count = usize::from(ctx.bar.pulse_count().max(1));
+    let sub_count = ctx.bar.subdivision().count();
+    let active_bar_pulses = ctx.snapshot.bar_phase * pulse_count as f64;
 
     for p in 0..pulse_count {
         for s in 0..sub_count {
-            let offset = bar.pulse_offset(p as u8, s);
+            let offset = ctx.bar.pulse_offset(p as u8, s);
             let next_offset = if s + 1 < sub_count {
-                bar.pulse_offset(p as u8, s + 1)
+                ctx.bar.pulse_offset(p as u8, s + 1)
             } else {
                 (p + 1) as f64
             };
             let norm = offset / pulse_count as f64;
             let col = ((norm * width as f64).floor() as usize).min(width.saturating_sub(1));
-            let is_current =
-                snapshot.playing && active_bar_pulses >= offset && active_bar_pulses < next_offset;
+            let is_current = ctx.snapshot.playing
+                && active_bar_pulses >= offset
+                && active_bar_pulses < next_offset;
 
             let ch = if s == 0 { '◆' } else { '•' };
             let style = if is_current {
                 Style::default()
-                    .fg(theme.flash)
+                    .fg(ctx.theme.flash)
                     .add_modifier(Modifier::BOLD)
             } else if s == 0 {
-                Style::default().fg(theme.text_muted)
+                Style::default().fg(ctx.theme.text_muted)
             } else {
-                Style::default().fg(theme.border)
+                Style::default().fg(ctx.theme.border)
             };
-            if let Some(cell) = buf.cell_mut((start_x + col as u16, y)) {
+            if let Some(cell) = buf.cell_mut((row.x + col as u16, row.y)) {
                 cell.set_char(ch).set_style(style);
             }
         }
     }
 }
 
-fn render_sweep_playhead(
-    buf: &mut Buffer,
-    start_x: u16,
-    y: u16,
-    width: usize,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let pulse_count = usize::from(bar.pulse_count().max(1));
-    let phase = if snapshot.playing {
-        snapshot.bar_phase.clamp(0.0, 1.0)
+fn render_sweep_playhead(buf: &mut Buffer, row: Rect, ctx: &TimelineCtx<'_>) {
+    let width = usize::from(row.width);
+    let pulse_count = usize::from(ctx.bar.pulse_count().max(1));
+    let phase = if ctx.snapshot.playing {
+        ctx.snapshot.bar_phase.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -601,20 +595,20 @@ fn render_sweep_playhead(
     let full_cells = total_eighths / 8;
     let partial_eighths = total_eighths % 8;
 
-    let fill_style = Style::default().fg(theme.playhead);
-    let track_style = Style::default().fg(theme.border);
-    let beat_tick_style = Style::default().fg(theme.text_muted);
+    let fill_style = Style::default().fg(ctx.theme.playhead);
+    let track_style = Style::default().fg(ctx.theme.border);
+    let beat_tick_style = Style::default().fg(ctx.theme.text_muted);
 
     // Draw background sweep track with Beat-start notches.
     for x in 0..width {
-        if let Some(cell) = buf.cell_mut((start_x + x as u16, y)) {
+        if let Some(cell) = buf.cell_mut((row.x + x as u16, row.y)) {
             cell.set_char('─').set_style(track_style);
         }
     }
     for p in 0..pulse_count {
-        if bar.grouping().is_beat_start(p as u8) {
+        if ctx.bar.grouping().is_beat_start(p as u8) {
             let x = (p * width) / pulse_count;
-            if let Some(cell) = buf.cell_mut((start_x + x as u16, y)) {
+            if let Some(cell) = buf.cell_mut((row.x + x as u16, row.y)) {
                 cell.set_char('┼').set_style(beat_tick_style);
             }
         }
@@ -622,35 +616,28 @@ fn render_sweep_playhead(
 
     // Overlay continuous sub-cell filled sweep bar.
     for x in 0..full_cells.min(width) {
-        if let Some(cell) = buf.cell_mut((start_x + x as u16, y)) {
+        if let Some(cell) = buf.cell_mut((row.x + x as u16, row.y)) {
             cell.set_char('█').set_style(fill_style);
         }
     }
     if partial_eighths > 0 && full_cells < width {
-        if let Some(cell) = buf.cell_mut((start_x + full_cells as u16, y)) {
+        if let Some(cell) = buf.cell_mut((row.x + full_cells as u16, row.y)) {
             cell.set_char(PARTIAL_BLOCKS[partial_eighths])
                 .set_style(fill_style);
         }
-    } else if snapshot.playing
+    } else if ctx.snapshot.playing
         && full_cells == 0
         && width > 0
-        && let Some(cell) = buf.cell_mut((start_x, y))
+        && let Some(cell) = buf.cell_mut((row.x, row.y))
     {
         cell.set_char(PARTIAL_BLOCKS[1]).set_style(fill_style);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_pulse_labels(
-    buf: &mut Buffer,
-    start_x: u16,
-    y: u16,
-    width: usize,
-    pulse_count: usize,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
+fn render_pulse_labels(buf: &mut Buffer, row: Rect, ctx: &TimelineCtx<'_>) {
+    let width = usize::from(row.width);
+    let pulse_count = usize::from(ctx.bar.pulse_count().max(1));
+
     for p in 0..pulse_count {
         let (x0, x1) = pulse_span(p, pulse_count, width);
         let span_w = x1.saturating_sub(x0);
@@ -658,36 +645,39 @@ fn render_pulse_labels(
         if span_w < label.len() {
             continue;
         }
-        let is_active = snapshot.playing && usize::from(snapshot.pulse_index) == p;
-        let is_beat_start = bar.grouping().is_beat_start(p as u8);
+        let is_active = ctx.snapshot.playing && usize::from(ctx.snapshot.pulse_index) == p;
+        let is_beat_start = ctx.bar.grouping().is_beat_start(p as u8);
         let mut style = if is_active {
             Style::default()
-                .fg(theme.active_beat)
+                .fg(ctx.theme.active_beat)
                 .add_modifier(Modifier::BOLD)
         } else if is_beat_start {
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(ctx.theme.text)
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.text_muted)
+            Style::default().fg(ctx.theme.text_muted)
         };
-        if bar.accent_at(p as u8) == Accent::Mute && !is_active {
-            style = Style::default().fg(theme.accent_mute);
+        if ctx.bar.accent_at(p as u8) == Accent::Mute && !is_active {
+            style = Style::default().fg(ctx.theme.accent_mute);
         }
 
         for (i, ch) in label.chars().enumerate() {
-            if let Some(cell) = buf.cell_mut((start_x + (x0 + i) as u16, y)) {
+            if let Some(cell) = buf.cell_mut((row.x + (x0 + i) as u16, row.y)) {
                 cell.set_char(ch).set_style(style);
             }
         }
     }
 
     // Playhead caret beneath the continuous sweep bar while playing.
-    if snapshot.playing && width > 0 {
-        let caret_col = ((snapshot.bar_phase.clamp(0.0, 0.9999) * width as f64).floor() as usize)
+    if ctx.snapshot.playing && width > 0 {
+        let caret_col = ((ctx.snapshot.bar_phase.clamp(0.0, 0.9999) * width as f64).floor()
+            as usize)
             .min(width - 1);
-        if let Some(cell) = buf.cell_mut((start_x + caret_col as u16, y)) {
+        if let Some(cell) = buf.cell_mut((row.x + caret_col as u16, row.y)) {
             cell.set_char('▲').set_style(
                 Style::default()
-                    .fg(theme.playhead)
+                    .fg(ctx.theme.playhead)
                     .add_modifier(Modifier::BOLD),
             );
         }
@@ -730,5 +720,28 @@ mod tests {
     fn big_text_width_matches_glyph_columns() {
         assert_eq!(big_text_width("120.0"), 3 + 1 + 3 + 1 + 3 + 1 + 1 + 1 + 3);
         assert_eq!(big_text_width("4/4"), 3 + 1 + 3 + 1 + 3);
+    }
+
+    #[test]
+    fn two_row_accent_blocks_keep_all_four_tiers_visually_distinct() {
+        let bar = Bar::four_four()
+            .with_accents(&[Accent::Strong, Accent::Medium, Accent::Soft, Accent::Mute])
+            .unwrap();
+        let snap = PlaybackSnapshot::default();
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 20, 2);
+        let mut buf = Buffer::empty(area);
+        let ctx = TimelineCtx {
+            bar: &bar,
+            snapshot: &snap,
+            theme: &theme,
+        };
+        render_accent_blocks(&mut buf, area, &ctx);
+
+        // Columns 0, 5, 10, 15 are the starts of pulses 0..3.
+        assert_eq!((buf[(0, 0)].symbol(), buf[(0, 1)].symbol()), ("█", "█"));
+        assert_eq!((buf[(5, 0)].symbol(), buf[(5, 1)].symbol()), ("▄", "█"));
+        assert_eq!((buf[(10, 0)].symbol(), buf[(10, 1)].symbol()), (" ", "█"));
+        assert_eq!((buf[(15, 0)].symbol(), buf[(15, 1)].symbol()), (" ", "·"));
     }
 }

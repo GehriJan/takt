@@ -44,15 +44,16 @@ impl TerminalGuard {
             return Err(err);
         }
         let backend = CrosstermBackend::new(stdout);
-        let mut terminal = match Terminal::new(backend) {
+        let terminal = match Terminal::new(backend) {
             Ok(term) => term,
             Err(err) => {
                 restore_terminal();
                 return Err(err);
             }
         };
-        terminal.clear()?;
-        Ok(Self { terminal })
+        let mut guard = Self { terminal };
+        guard.terminal.clear()?;
+        Ok(guard)
     }
 
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {

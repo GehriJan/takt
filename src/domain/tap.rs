@@ -14,8 +14,6 @@ use crate::domain::rhythm::Tempo;
 #[derive(Debug, Clone)]
 pub struct TapTempo {
     taps: VecDeque<Duration>,
-    max_taps: usize,
-    idle_reset: Duration,
 }
 
 impl TapTempo {
@@ -27,8 +25,6 @@ impl TapTempo {
     pub fn new() -> Self {
         Self {
             taps: VecDeque::with_capacity(Self::MAX_TAPS),
-            max_taps: Self::MAX_TAPS,
-            idle_reset: Self::IDLE_RESET,
         }
     }
 
@@ -41,14 +37,14 @@ impl TapTempo {
     /// [`Tempo`] once at least two taps have been recorded in the active window.
     pub fn tap(&mut self, now: Duration) -> Option<Tempo> {
         if let Some(&last) = self.taps.back() {
-            if now < last || now.saturating_sub(last) > self.idle_reset {
+            if now < last || now.saturating_sub(last) > Self::IDLE_RESET {
                 self.taps.clear();
             } else if now == last {
                 return self.compute_tempo();
             }
         }
 
-        if self.taps.len() == self.max_taps {
+        if self.taps.len() == Self::MAX_TAPS {
             self.taps.pop_front();
         }
         self.taps.push_back(now);
@@ -75,7 +71,7 @@ impl TapTempo {
 
     fn is_idle(&self, now: Duration) -> bool {
         match self.taps.back() {
-            Some(&last) => now < last || now.saturating_sub(last) > self.idle_reset,
+            Some(&last) => now < last || now.saturating_sub(last) > Self::IDLE_RESET,
             None => true,
         }
     }
@@ -173,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn extreme_tap_speeds_clamp_to_valid_tempo_range() {
+    fn extreme_tap_tempos_clamp_to_valid_tempo_range() {
         let mut tap = TapTempo::new();
         tap.tap(ms(0));
         // 50 ms = 1200 BPM -> clamps to 400.0 BPM.
