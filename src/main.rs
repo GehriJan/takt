@@ -2,16 +2,29 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 
-use takt::audio::AudioEngine;
+use takt::audio::{AudioEngine, AudioStatus, EngineConfig, list_kits, list_output_devices};
 use takt::cli::Cli;
+use takt::config::config_dir;
 use takt::domain::Bar;
+
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if cli.list_kits || cli.list_devices {
+        return match run_listings(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("takt: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if !cli.headless {
         eprintln!("takt: interactive TUI is not yet implemented; try `takt --headless [BPM]`");
@@ -27,6 +40,42 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_listings(cli: &Cli) -> Result<(), String> {
+    if cli.list_kits {
+        let cfg_dir = config_dir();
+        let kits = list_kits(cfg_dir.as_deref());
+        for kit in kits {
+            if kit.is_builtin {
+                println!("{:<14} {} (built-in)", kit.id, kit.display_name);
+            } else if let Some(path) = kit.manifest_path {
+                println!("{:<14} {} ({})", kit.id, kit.display_name, path.display());
+            } else {
+                println!("{:<14} {}", kit.id, kit.display_name);
+            }
+        }
+    }
+
+    if cli.list_devices {
+        if cli.list_kits {
+            println!();
+        }
+        let devices = list_output_devices().map_err(|e| e.to_string())?;
+        if devices.is_empty() {
+            println!("No audio output devices found.");
+        } else {
+            for dev in devices {
+                if dev.is_default {
+                    println!("* {} (default)", dev.name);
+                } else {
+                    println!("  {}", dev.name);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn run_headless(cli: Cli) -> Result<(), String> {
     let tempo = cli.resolved_tempo();
     let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
@@ -37,7 +86,15 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         );
     }
 
-    let mut engine = AudioEngine::open_default(tempo, bar).map_err(|e| e.to_string())?;
+    let cfg = EngineConfig {
+        device_name: cli.device.clone(),
+        kit_name: cli.resolved_kit_name().to_owned(),
+        config_dir: config_dir(),
+        tempo,
+        bar,
+        mix: cli.resolved_mix(),
+    };
+    let mut engine = AudioEngine::open(cfg).map_err(|e| e.to_string())?;
 
     let running = Arc::new(AtomicBool::new(true));
     let running_flag = Arc::clone(&running);
@@ -51,13 +108,31 @@ fn run_headless(cli: Cli) -> Result<(), String> {
 
     engine.start();
     eprintln!(
-        "takt: {} BPM ({}) | {} | Woodblock (Ctrl-C to stop)",
+        "takt: {} BPM ({}) | {} | {} | {} (Ctrl-C to stop)",
         tempo,
         bar.beat_unit(),
         describe_bar(&bar),
+        engine.active_kit().display_name(),
+        engine.active_device_name(),
     );
 
+    let mut announced_disconnect = false;
+    let mut last_reconnect_attempt = Instant::now() - RECONNECT_INTERVAL;
+
     while running.load(Ordering::SeqCst) {
+        if engine.status() == AudioStatus::Disconnected {
+            if !announced_disconnect {
+                eprintln!("takt: audio output disconnected; attempting to reconnect...");
+                announced_disconnect = true;
+            }
+            if last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
+                last_reconnect_attempt = Instant::now();
+                if engine.reconnect().is_ok() {
+                    eprintln!("takt: reconnected to {}", engine.active_device_name());
+                    announced_disconnect = false;
+                }
+            }
+        }
         thread::park_timeout(Duration::from_millis(100));
     }
 

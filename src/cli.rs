@@ -1,5 +1,6 @@
 use clap::Parser;
 
+use crate::audio::{BuiltinKit, MixVolumes};
 use crate::domain::{
     Accent, Bar, BeatUnit, DomainError, Grouping, Meter, Subdivision, Swing, Tempo,
 };
@@ -42,6 +43,34 @@ pub struct Cli {
     #[arg(long, value_name = "PATTERN", value_parser = parse_accents)]
     pub accents: Option<AccentPattern>,
 
+    /// Sound Kit to play (built-in: woodblock, mechanical, digital, percussion; or a custom kit).
+    #[arg(long, value_name = "NAME")]
+    pub kit: Option<String>,
+
+    /// List all available built-in and custom Sound Kits and exit.
+    #[arg(long)]
+    pub list_kits: bool,
+
+    /// Audio output device name (or unique substring). Defaults to the OS default output device.
+    #[arg(long, value_name = "NAME")]
+    pub device: Option<String>,
+
+    /// List available audio output devices and exit.
+    #[arg(long)]
+    pub list_devices: bool,
+
+    /// Master output volume percentage (0–200). Defaults to 100.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_volume)]
+    pub volume: Option<f32>,
+
+    /// Beat volume percentage (0–200). Defaults to 100.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_volume)]
+    pub beat_volume: Option<f32>,
+
+    /// Subdivision volume percentage (0–200). Defaults to 100.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_volume)]
+    pub subdivision_volume: Option<f32>,
+
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
     pub headless: bool,
@@ -51,6 +80,21 @@ impl Cli {
     /// Returns the requested [`Tempo`], falling back to the default (120.0 BPM).
     pub fn resolved_tempo(&self) -> Tempo {
         self.tempo.unwrap_or_default()
+    }
+
+    /// Returns the requested Sound Kit name, defaulting to `woodblock`.
+    pub fn resolved_kit_name(&self) -> &str {
+        self.kit.as_deref().unwrap_or(BuiltinKit::Woodblock.id())
+    }
+
+    /// Returns the resolved Master / Beat / Subdivision mix gains.
+    pub fn resolved_mix(&self) -> MixVolumes {
+        MixVolumes {
+            master: self.volume.unwrap_or(1.0),
+            beat: self.beat_volume.unwrap_or(1.0),
+            subdivision: self.subdivision_volume.unwrap_or(1.0),
+        }
+        .clamped()
     }
 
     /// Builds the [`Bar`] described by the rhythm options.
@@ -93,6 +137,19 @@ where
     raw.parse().map_err(|err: DomainError| err.to_string())
 }
 
+fn parse_volume(raw: &str) -> Result<f32, String> {
+    let number = raw.trim().trim_end_matches('%').trim();
+    let pct: f32 = number
+        .parse()
+        .map_err(|_| format!("invalid volume '{raw}': expected a percentage between 0 and 200"))?;
+    if !pct.is_finite() || !(0.0..=200.0).contains(&pct) {
+        return Err(format!(
+            "volume '{raw}' is out of range (expected 0 to 200%)"
+        ));
+    }
+    Ok(pct / 100.0)
+}
+
 /// Parsed `--accents` pattern wrapper so `clap` treats it as a single argument value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccentPattern(pub Vec<Accent>);
@@ -126,6 +183,8 @@ mod tests {
         assert!(cli.headless);
         assert_eq!(cli.resolved_tempo().bpm(), 120.0);
         assert_eq!(cli.resolved_bar().unwrap(), Bar::four_four());
+        assert_eq!(cli.resolved_kit_name(), "woodblock");
+        assert_eq!(cli.resolved_mix(), MixVolumes::default());
     }
 
     #[test]
@@ -185,6 +244,38 @@ mod tests {
         assert_eq!(bar.beat_unit(), BeatUnit::Eighth);
         use Accent::{Medium as M, Mute as Z, Soft as S, Strong as X};
         assert_eq!(bar.accents(), &[X, Z, M, Z, S, Z]);
+    }
+
+    #[test]
+    fn cli_parses_kit_device_listing_and_mix_volumes() {
+        let cli = Cli::try_parse_from([
+            "takt",
+            "--headless",
+            "--kit",
+            "percussion",
+            "--device",
+            "Built-in",
+            "--volume",
+            "80%",
+            "--beat-volume",
+            "100",
+            "--subdivision-volume",
+            "50%",
+        ])
+        .unwrap();
+        assert_eq!(cli.resolved_kit_name(), "percussion");
+        assert_eq!(cli.device.as_deref(), Some("Built-in"));
+        let mix = cli.resolved_mix();
+        assert!((mix.master - 0.8).abs() < 1e-6);
+        assert!((mix.beat - 1.0).abs() < 1e-6);
+        assert!((mix.subdivision - 0.5).abs() < 1e-6);
+
+        let list = Cli::try_parse_from(["takt", "--list-kits", "--list-devices"]).unwrap();
+        assert!(list.list_kits);
+        assert!(list.list_devices);
+
+        let bad_vol = Cli::try_parse_from(["takt", "--volume", "250"]).unwrap_err();
+        assert!(bad_vol.to_string().contains("out of range"));
     }
 
     #[test]
