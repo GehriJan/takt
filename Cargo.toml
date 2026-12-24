@@ -1,0 +1,13 @@
+[package]
+name = "takt"
+version = "0.1.0"
+edition = "2024"
+description = "A professional terminal metronome for practice, rehearsal, and live timing"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+ctrlc = "3"
+rtrb = "0.3"
+thiserror = "2"
