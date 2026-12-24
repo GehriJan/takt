@@ -15,6 +15,9 @@ pub enum DomainError {
     #[error("tempo {bpm} BPM is out of range (must be between {min} and {max} BPM)")]
     TempoOutOfRange { bpm: f64, min: f64, max: f64 },
 
+    #[error("invalid tempo '{0}': expected a number between {min} and {max}", min = Tempo::MIN_BPM, max = Tempo::MAX_BPM)]
+    TempoSyntax(String),
+
     #[error(
         "invalid meter {numerator}/{denominator}: numerator must be 1..={max} and denominator a power of two (1..=32)"
     )]
@@ -90,6 +93,40 @@ impl Tempo {
     #[inline]
     pub const fn bpm(self) -> f64 {
         self.0
+    }
+
+    /// Creates a [`Tempo`] rounded to `0.1` BPM precision and clamped to
+    /// [`Self::MIN_BPM`]..=[`Self::MAX_BPM`].
+    #[inline]
+    pub fn from_bpm_clamped(bpm: f64) -> Self {
+        if !bpm.is_finite() {
+            return Self::default();
+        }
+        let rounded = (bpm * 10.0).round() / 10.0;
+        Self(rounded.clamp(Self::MIN_BPM, Self::MAX_BPM))
+    }
+
+    /// Returns a new [`Tempo`] adjusted by `delta_bpm`, rounded to `0.1` BPM and clamped
+    /// to [`Self::MIN_BPM`]..=[`Self::MAX_BPM`].
+    #[inline]
+    #[must_use]
+    pub fn adjusted(self, delta_bpm: f64) -> Self {
+        Self::from_bpm_clamped(self.0 + delta_bpm)
+    }
+}
+
+impl FromStr for Tempo {
+    type Err = DomainError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        let bpm: f64 = trimmed
+            .parse()
+            .map_err(|_| DomainError::TempoSyntax(raw.to_owned()))?;
+        // Validate range before rounding so values outside 20.0..=400.0 are never silently clamped.
+        let validated = Self::new(bpm)?;
+        let rounded = (validated.bpm() * 10.0).round() / 10.0;
+        Ok(Self(rounded.clamp(Self::MIN_BPM, Self::MAX_BPM)))
     }
 }
 
@@ -361,6 +398,24 @@ impl Grouping {
             start = end;
             Some(len)
         })
+    }
+
+    /// Given a normalized `bar_phase` in `0.0..1.0`, returns `(beat_index, beat_phase)` where
+    /// `beat_index` is the zero-based Beat within the Bar and `beat_phase` is the normalized
+    /// progress (`0.0..1.0`) through that Beat.
+    pub fn beat_position(&self, bar_phase: f64) -> (u32, f64) {
+        let clamped_phase = bar_phase.clamp(0.0, 1.0 - f64::EPSILON);
+        let pulse_pos = clamped_phase * f64::from(self.pulse_count);
+        let mut cursor = 0.0;
+        for (beat_idx, len) in self.beat_lengths().enumerate() {
+            let len_f = f64::from(len);
+            if pulse_pos < cursor + len_f || beat_idx + 1 == self.beat_count() as usize {
+                let phase = ((pulse_pos - cursor) / len_f).clamp(0.0, 1.0);
+                return (beat_idx as u32, phase);
+            }
+            cursor += len_f;
+        }
+        (0, 0.0)
     }
 }
 
@@ -853,5 +908,55 @@ mod tests {
         bar.set_accent(200, M);
         assert_eq!(bar.accents(), &[X, M, S, M]);
         assert!(bar.with_accents(&[X]).is_err());
+    }
+
+    #[test]
+    fn tempo_from_str_parses_tenths_and_rejects_invalid_or_out_of_range() {
+        assert_eq!("120".parse::<Tempo>().unwrap().bpm(), 120.0);
+        assert_eq!(" 92.5 ".parse::<Tempo>().unwrap().bpm(), 92.5);
+        assert_eq!("20.0".parse::<Tempo>().unwrap().bpm(), 20.0);
+        assert_eq!("400".parse::<Tempo>().unwrap().bpm(), 400.0);
+        assert_eq!("128.46".parse::<Tempo>().unwrap().bpm(), 128.5);
+
+        assert!(matches!(
+            "19.99".parse::<Tempo>(),
+            Err(DomainError::TempoOutOfRange { .. })
+        ));
+        assert!(matches!(
+            "400.01".parse::<Tempo>(),
+            Err(DomainError::TempoOutOfRange { .. })
+        ));
+        assert!(matches!(
+            "abc".parse::<Tempo>(),
+            Err(DomainError::TempoSyntax(_))
+        ));
+        assert!(matches!(
+            "".parse::<Tempo>(),
+            Err(DomainError::TempoSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn tempo_adjusted_rounds_to_tenths_and_clamps() {
+        let t = Tempo::new(120.0).unwrap();
+        assert_eq!(t.adjusted(0.1).adjusted(0.2).bpm(), 120.3);
+        assert_eq!(t.adjusted(-200.0).bpm(), Tempo::MIN_BPM);
+        assert_eq!(t.adjusted(500.0).bpm(), Tempo::MAX_BPM);
+    }
+
+    #[test]
+    fn grouping_beat_position_tracks_unequal_beats() {
+        let g: Grouping = "2+2+3".parse().unwrap();
+        let (b0, p0) = g.beat_position(1.0 / 7.0);
+        assert_eq!(b0, 0);
+        assert!((p0 - 0.5).abs() < 1e-9);
+
+        let (b1, p1) = g.beat_position(2.0 / 7.0);
+        assert_eq!(b1, 1);
+        assert!(p1.abs() < 1e-9);
+
+        let (b2, p2) = g.beat_position(5.5 / 7.0);
+        assert_eq!(b2, 2);
+        assert!((p2 - 0.5).abs() < 1e-9);
     }
 }
