@@ -74,6 +74,10 @@ pub struct Cli {
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
     pub headless: bool,
+
+    /// Run the interactive TUI with a monotonic visual clock and no audio output.
+    #[arg(long, conflicts_with = "headless")]
+    pub visual_only: bool,
 }
 
 impl Cli {
@@ -276,6 +280,13 @@ mod tests {
 
         let bad_vol = Cli::try_parse_from(["takt", "--volume", "250"]).unwrap_err();
         assert!(bad_vol.to_string().contains("out of range"));
+
+        let visual = Cli::try_parse_from(["takt", "--visual-only", "110", "3/4"]).unwrap();
+        assert!(visual.visual_only);
+        assert!(!visual.headless);
+        assert_eq!(visual.resolved_tempo().bpm(), 110.0);
+
+        assert!(Cli::try_parse_from(["takt", "--headless", "--visual-only"]).is_err());
     }
 
     #[test]

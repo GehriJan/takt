@@ -10,6 +10,8 @@ use takt::audio::{AudioEngine, AudioStatus, EngineConfig, list_kits, list_output
 use takt::cli::Cli;
 use takt::config::config_dir;
 use takt::domain::Bar;
+use takt::tui::backend::PlaybackController;
+use takt::tui::run_tui;
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -26,18 +28,43 @@ fn main() -> ExitCode {
         };
     }
 
-    if !cli.headless {
-        eprintln!("takt: interactive TUI is not yet implemented; try `takt --headless [BPM]`");
-        return ExitCode::SUCCESS;
-    }
+    let result = if cli.headless {
+        run_headless(cli)
+    } else {
+        run_interactive(cli)
+    };
 
-    match run_headless(cli) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("takt: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_interactive(cli: Cli) -> Result<(), String> {
+    let tempo = cli.resolved_tempo();
+    let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
+    let notice = if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
+        Some(format!(
+            "Swing {} ignored (needs even subdivision)",
+            bar.swing()
+        ))
+    } else {
+        None
+    };
+
+    let cfg = EngineConfig {
+        device_name: cli.device.clone(),
+        kit_name: cli.resolved_kit_name().to_owned(),
+        config_dir: config_dir(),
+        tempo,
+        bar,
+        mix: cli.resolved_mix(),
+    };
+    let controller = PlaybackController::open(cfg, cli.visual_only).map_err(|e| e.to_string())?;
+    run_tui(controller, notice).map_err(|e| format!("terminal error: {e}"))
 }
 
 fn run_listings(cli: &Cli) -> Result<(), String> {
