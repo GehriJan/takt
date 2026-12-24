@@ -29,7 +29,13 @@ fn main() -> ExitCode {
 
 fn run_headless(cli: Cli) -> Result<(), String> {
     let tempo = cli.resolved_tempo();
-    let bar = Bar::four_four();
+    let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
+    if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
+        eprintln!(
+            "takt: swing {} ignored: it needs an even subdivision (2, 4, 6, or 8)",
+            bar.swing()
+        );
+    }
 
     let mut engine = AudioEngine::open_default(tempo, bar).map_err(|e| e.to_string())?;
 
@@ -45,9 +51,10 @@ fn run_headless(cli: Cli) -> Result<(), String> {
 
     engine.start();
     eprintln!(
-        "takt: {} BPM | {} | Woodblock (Ctrl-C to stop)",
+        "takt: {} BPM ({}) | {} | Woodblock (Ctrl-C to stop)",
         tempo,
-        bar.meter()
+        bar.beat_unit(),
+        describe_bar(&bar),
     );
 
     while running.load(Ordering::SeqCst) {
@@ -56,4 +63,18 @@ fn run_headless(cli: Cli) -> Result<(), String> {
 
     engine.stop();
     Ok(())
+}
+
+fn describe_bar(bar: &Bar) -> String {
+    let mut desc = bar.meter().to_string();
+    if !bar.grouping().is_simple() {
+        desc.push_str(&format!(" ({})", bar.grouping()));
+    }
+    if bar.subdivision().count() > 1 {
+        desc.push_str(&format!(" ×{}", bar.subdivision()));
+    }
+    if !bar.effective_swing().is_straight() {
+        desc.push_str(&format!(" swing {}", bar.effective_swing()));
+    }
+    desc
 }

@@ -1,6 +1,8 @@
 use clap::Parser;
 
-use crate::domain::{DomainError, Tempo};
+use crate::domain::{
+    Accent, Bar, BeatUnit, DomainError, Grouping, Meter, Subdivision, Swing, Tempo,
+};
 
 /// Command-line options for `takt`.
 #[derive(Debug, Clone, Parser)]
@@ -10,9 +12,35 @@ use crate::domain::{DomainError, Tempo};
     about = "A professional terminal metronome for practice, rehearsal, and live timing"
 )]
 pub struct Cli {
-    /// Tempo in beats per minute (20.0–400.0). Defaults to 120.0 BPM.
+    /// Tempo in beats per minute (20.0–400.0), counted in the Beat Unit. Defaults to 120.0.
     #[arg(value_name = "BPM", value_parser = parse_tempo)]
     pub tempo: Option<Tempo>,
+
+    /// Meter such as 4/4, 6/8, or 7/8. Defaults to 4/4.
+    #[arg(value_name = "METER", value_parser = parse_domain::<Meter>)]
+    pub meter: Option<Meter>,
+
+    /// Grouping of the Bar's pulses into Beats, such as 2+2+3 for 7/8.
+    #[arg(long, value_name = "BEATS", value_parser = parse_domain::<Grouping>)]
+    pub grouping: Option<Grouping>,
+
+    /// Note value the tempo counts: whole, half, dotted-half, quarter, dotted-quarter,
+    /// eighth, dotted-eighth, sixteenth (or 1, 2, 2., 4, 4., 8, 8., 16).
+    /// Defaults to the Meter's natural Beat Unit (quarter in 4/4, dotted-quarter in 6/8).
+    #[arg(long, value_name = "UNIT", value_parser = parse_domain::<BeatUnit>)]
+    pub beat_unit: Option<BeatUnit>,
+
+    /// Pulses per base unit of the Meter: 1 (none) to 8, e.g. 2 for duplets, 3 for triplets.
+    #[arg(long, value_name = "N", value_parser = parse_domain::<Subdivision>)]
+    pub subdivision: Option<Subdivision>,
+
+    /// Swing for even Subdivisions as a percentage from 50 (straight) to 75, e.g. 66.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_domain::<Swing>)]
+    pub swing: Option<Swing>,
+
+    /// Accent per pulse, one digit each: 3 Strong, 2 Medium, 1 Soft, 0 Mute (e.g. 3121).
+    #[arg(long, value_name = "PATTERN", value_parser = parse_accents)]
+    pub accents: Option<AccentPattern>,
 
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
@@ -23,6 +51,27 @@ impl Cli {
     /// Returns the requested [`Tempo`], falling back to the default (120.0 BPM).
     pub fn resolved_tempo(&self) -> Tempo {
         self.tempo.unwrap_or_default()
+    }
+
+    /// Builds the [`Bar`] described by the rhythm options.
+    pub fn resolved_bar(&self) -> Result<Bar, DomainError> {
+        let mut bar = Bar::new(self.meter.unwrap_or_default());
+        if let Some(beat_unit) = self.beat_unit {
+            bar = bar.with_beat_unit(beat_unit);
+        }
+        if let Some(grouping) = self.grouping {
+            bar = bar.with_grouping(grouping)?;
+        }
+        if let Some(subdivision) = self.subdivision {
+            bar = bar.with_subdivision(subdivision);
+        }
+        if let Some(swing) = self.swing {
+            bar = bar.with_swing(swing);
+        }
+        if let Some(accents) = &self.accents {
+            bar = bar.with_accents(&accents.0)?;
+        }
+        Ok(bar)
     }
 }
 
@@ -37,15 +86,46 @@ fn parse_tempo(raw: &str) -> Result<Tempo, String> {
     Tempo::new(bpm).map_err(|err: DomainError| err.to_string())
 }
 
+fn parse_domain<T>(raw: &str) -> Result<T, String>
+where
+    T: std::str::FromStr<Err = DomainError>,
+{
+    raw.parse().map_err(|err: DomainError| err.to_string())
+}
+
+/// Parsed `--accents` pattern wrapper so `clap` treats it as a single argument value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccentPattern(pub Vec<Accent>);
+
+fn parse_accents(raw: &str) -> Result<AccentPattern, String> {
+    if raw.is_empty() {
+        return Err("invalid accent pattern: expected at least one digit (0–3)".to_owned());
+    }
+    let accents = raw
+        .chars()
+        .map(|c| match c {
+            '3' => Ok(Accent::Strong),
+            '2' => Ok(Accent::Medium),
+            '1' => Ok(Accent::Soft),
+            '0' => Ok(Accent::Mute),
+            other => Err(format!(
+                "invalid accent '{other}' in '{raw}': use 3 (Strong), 2 (Medium), 1 (Soft), or 0 (Mute)"
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AccentPattern(accents))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cli_defaults_to_120_bpm() {
+    fn cli_defaults_to_120_bpm_in_four_four() {
         let cli = Cli::try_parse_from(["takt", "--headless"]).unwrap();
         assert!(cli.headless);
         assert_eq!(cli.resolved_tempo().bpm(), 120.0);
+        assert_eq!(cli.resolved_bar().unwrap(), Bar::four_four());
     }
 
     #[test]
@@ -64,5 +144,64 @@ mod tests {
 
         let high = Cli::try_parse_from(["takt", "--headless", "450"]).unwrap_err();
         assert!(high.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn cli_builds_additive_bar_with_subdivision_and_swing() {
+        let cli = Cli::try_parse_from([
+            "takt",
+            "--headless",
+            "120",
+            "7/8",
+            "--grouping",
+            "2+2+3",
+            "--subdivision",
+            "2",
+            "--swing",
+            "60%",
+        ])
+        .unwrap();
+        let bar = cli.resolved_bar().unwrap();
+        assert_eq!(bar.meter().to_string(), "7/8");
+        assert_eq!(bar.beat_unit(), BeatUnit::Eighth);
+        assert_eq!(bar.grouping().to_string(), "2+2+3");
+        assert_eq!(bar.subdivision().count(), 2);
+        assert_eq!(bar.effective_swing().ratio(), 0.6);
+    }
+
+    #[test]
+    fn cli_overrides_beat_unit_and_accents() {
+        let cli = Cli::try_parse_from([
+            "takt",
+            "90",
+            "6/8",
+            "--beat-unit",
+            "eighth",
+            "--accents",
+            "302010",
+        ])
+        .unwrap();
+        let bar = cli.resolved_bar().unwrap();
+        assert_eq!(bar.beat_unit(), BeatUnit::Eighth);
+        use Accent::{Medium as M, Mute as Z, Soft as S, Strong as X};
+        assert_eq!(bar.accents(), &[X, Z, M, Z, S, Z]);
+    }
+
+    #[test]
+    fn cli_reports_rhythm_errors_clearly() {
+        let mismatch = Cli::try_parse_from(["takt", "120", "7/8", "--grouping", "3+3"]).unwrap();
+        assert!(
+            mismatch
+                .resolved_bar()
+                .unwrap_err()
+                .to_string()
+                .contains("spans 6 pulses")
+        );
+
+        let bad = Cli::try_parse_from(["takt", "120", "4/4", "--accents", "31x1"]).unwrap_err();
+        assert!(bad.to_string().contains("invalid accent 'x'"));
+
+        let bad_meter = Cli::try_parse_from(["takt", "120", "4/3"]).unwrap_err();
+        assert!(bad_meter.to_string().contains("invalid meter"));
     }
 }
