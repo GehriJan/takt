@@ -1,4 +1,4 @@
-use crate::audio::dsp::WoodblockVoice;
+use crate::audio::dsp::{BuiltinKit, ClickTier, DspVoice};
 use crate::domain::Accent;
 
 /// Fixed polyphony limit for the pre-allocated voice pool on the audio thread.
@@ -9,7 +9,7 @@ pub const VOICE_POOL_SIZE: usize = 16;
 /// Never allocates heap memory; safe to run inside a real-time audio callback.
 #[derive(Debug, Clone)]
 pub struct VoicePool {
-    voices: [Option<WoodblockVoice>; VOICE_POOL_SIZE],
+    voices: [Option<DspVoice>; VOICE_POOL_SIZE],
     master_gain: f32,
     muted: bool,
 }
@@ -25,9 +25,10 @@ impl VoicePool {
 
     /// Triggers a voice for `accent` into a free slot, or steals the quietest slot if full.
     pub fn trigger(&mut self, accent: Accent, sample_rate: u32) {
-        let Some(voice) = WoodblockVoice::trigger(accent, sample_rate) else {
+        let Some(tier) = ClickTier::from_pulse(accent, false) else {
             return;
         };
+        let voice = DspVoice::trigger(BuiltinKit::Woodblock, tier, sample_rate);
 
         if let Some(slot) = self.voices.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(voice);
