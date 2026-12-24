@@ -20,8 +20,20 @@ const MAX_CHUNK_EVENTS: usize = 64;
 pub enum AudioCommand {
     Start,
     Stop,
+    /// Applies immediately, preserving the phase within the current [`Bar`].
     SetTempo(Tempo),
     SetMuted(bool),
+    /// Applies immediately to one base pulse of the current [`Bar`].
+    SetAccent {
+        pulse_index: u8,
+        accent: Accent,
+    },
+    /// Replaces the [`Bar`] structure (and optionally the [`Tempo`], for a **Preset** switch).
+    /// Immediate when stopped; queued for the next Bar boundary while playing.
+    ChangeBar {
+        bar: Bar,
+        tempo: Option<Tempo>,
+    },
 }
 
 /// Errors produced while opening or starting the audio output stream.
@@ -51,6 +63,7 @@ pub struct AtomicPlaybackState {
     pulse_index: AtomicU8,
     bar_phase_bits: AtomicU64,
     pulse_phase_bits: AtomicU64,
+    change_pending: AtomicBool,
     stream_errored: AtomicBool,
 }
 
@@ -63,6 +76,8 @@ impl AtomicPlaybackState {
             .store(snap.bar_phase.to_bits(), Ordering::Relaxed);
         self.pulse_phase_bits
             .store(snap.pulse_phase.to_bits(), Ordering::Relaxed);
+        self.change_pending
+            .store(snap.change_pending, Ordering::Relaxed);
     }
 
     pub fn load_snapshot(&self) -> PlaybackSnapshot {
@@ -72,6 +87,7 @@ impl AtomicPlaybackState {
             pulse_index: self.pulse_index.load(Ordering::Relaxed),
             bar_phase: f64::from_bits(self.bar_phase_bits.load(Ordering::Relaxed)),
             pulse_phase: f64::from_bits(self.pulse_phase_bits.load(Ordering::Relaxed)),
+            change_pending: self.change_pending.load(Ordering::Relaxed),
         }
     }
 
@@ -118,6 +134,11 @@ impl AudioProcessor {
                 AudioCommand::Stop => self.scheduler.stop(),
                 AudioCommand::SetTempo(tempo) => self.scheduler.set_tempo(tempo),
                 AudioCommand::SetMuted(muted) => self.mixer.set_muted(muted),
+                AudioCommand::SetAccent {
+                    pulse_index,
+                    accent,
+                } => self.scheduler.set_accent(pulse_index, accent),
+                AudioCommand::ChangeBar { bar, tempo } => self.scheduler.change_bar(bar, tempo),
             }
         }
     }
@@ -141,6 +162,7 @@ impl AudioProcessor {
                 frame_offset: 0,
                 bar_index: 0,
                 pulse_index: 0,
+                subdivision_index: 0,
                 accent: Accent::Mute,
             }; MAX_CHUNK_EVENTS];
             let mut event_count = 0usize;
@@ -155,7 +177,13 @@ impl AudioProcessor {
             let mut event_idx = 0usize;
             for local_frame in 0..chunk_frames {
                 while event_idx < event_count && events[event_idx].frame_offset == local_frame {
-                    self.mixer.trigger(events[event_idx].accent, sample_rate);
+                    let event = events[event_idx];
+                    let accent = if event.is_subdivision() {
+                        Accent::Soft
+                    } else {
+                        event.accent
+                    };
+                    self.mixer.trigger(accent, sample_rate);
                     event_idx += 1;
                 }
 
@@ -234,6 +262,26 @@ impl AudioEngine {
 
     pub fn stop(&mut self) -> bool {
         self.send(AudioCommand::Stop)
+    }
+
+    pub fn set_tempo(&mut self, tempo: Tempo) -> bool {
+        self.send(AudioCommand::SetTempo(tempo))
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> bool {
+        self.send(AudioCommand::SetMuted(muted))
+    }
+
+    pub fn set_accent(&mut self, pulse_index: u8, accent: Accent) -> bool {
+        self.send(AudioCommand::SetAccent {
+            pulse_index,
+            accent,
+        })
+    }
+
+    /// See [`AudioCommand::ChangeBar`].
+    pub fn change_bar(&mut self, bar: Bar, tempo: Option<Tempo>) -> bool {
+        self.send(AudioCommand::ChangeBar { bar, tempo })
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -331,5 +379,38 @@ mod tests {
 
         // Second half of the 1-second tail should be strictly silent.
         assert!(tail[24_000..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn processor_queues_bar_change_while_playing_and_publishes_pending_state() {
+        let (mut tx, rx) = RingBuffer::new(16);
+        let state = Arc::new(AtomicPlaybackState::default());
+        let mut proc = AudioProcessor::new(
+            48_000,
+            Tempo::new(120.0).unwrap(),
+            Bar::four_four(),
+            rx,
+            Arc::clone(&state),
+        );
+
+        tx.push(AudioCommand::Start).unwrap();
+        let mut buf = vec![0.0_f32; 1024];
+        proc.render_interleaved(&mut buf, 1);
+
+        let seven_eight = Bar::new("7/8".parse().unwrap());
+        tx.push(AudioCommand::ChangeBar {
+            bar: seven_eight,
+            tempo: None,
+        })
+        .unwrap();
+        proc.render_interleaved(&mut buf, 1);
+        assert!(state.load_snapshot().change_pending);
+        assert_eq!(proc.scheduler.bar().meter().numerator(), 4);
+
+        // Cross the 4/4 Bar boundary at 96,000 samples.
+        let mut long = vec![0.0_f32; 96_000];
+        proc.render_interleaved(&mut long, 1);
+        assert!(!state.load_snapshot().change_pending);
+        assert_eq!(proc.scheduler.bar().meter().numerator(), 7);
     }
 }
