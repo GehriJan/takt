@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::audio::{
-    AudioEngine, AudioError, AudioStatus, BuiltinKit, EngineConfig, KitInfo, MixVolumes, list_kits,
+    AudioEngine, AudioError, AudioStatus, EngineConfig, KitInfo, MixVolumes, list_kits,
 };
 use crate::domain::{Accent, Bar, PlaybackSnapshot, Tempo, VisualClock};
 
@@ -64,27 +64,13 @@ impl PlaybackController {
     /// this automatically falls back to [`VisualClock`] with [`OutputMode::AudioUnavailable`]
     /// instead of failing. Explicit `--kit` or `--device` lookup errors still propagate.
     pub fn open(cfg: EngineConfig, visual_only: bool) -> Result<Self, AudioError> {
-        let tempo = cfg.tempo;
-        let bar = cfg.bar;
-        let mix = cfg.mix.clamped();
-        let kit_id = cfg.kit_name.clone();
-        let device_query = cfg.device_name.clone();
-        let config_dir = cfg.config_dir.clone();
-        let available_kits = list_kits(config_dir.as_deref());
+        let available_kits = list_kits(cfg.config_dir.as_deref());
 
         if visual_only {
-            return Ok(Self::visual_with_meta(
-                tempo,
-                bar,
-                mix,
-                kit_id,
-                available_kits,
-                device_query,
-                config_dir,
-                None,
-            ));
+            return Ok(Self::visual_from_config(cfg, available_kits, None));
         }
 
+        let fallback_cfg = cfg.clone();
         match AudioEngine::open(cfg) {
             Ok(engine) => Ok(Self {
                 mode: OutputMode::Audio {
@@ -96,29 +82,24 @@ impl PlaybackController {
                     engine: Box::new(engine),
                     reconnect_elapsed: RECONNECT_INTERVAL,
                 },
-                tempo,
-                active_bar: bar,
+                tempo: fallback_cfg.tempo,
+                active_bar: fallback_cfg.bar,
                 pending: None,
                 playing: false,
                 muted: false,
-                mix,
+                mix: fallback_cfg.mix.clamped(),
                 available_kits,
-                device_query,
-                config_dir,
+                device_query: fallback_cfg.device_name,
+                config_dir: fallback_cfg.config_dir,
             }),
             Err(
                 err @ (AudioError::Kit(_)
                 | AudioError::DeviceNotFound { .. }
                 | AudioError::AmbiguousDevice { .. }),
             ) => Err(err),
-            Err(err) => Ok(Self::visual_with_meta(
-                tempo,
-                bar,
-                mix,
-                kit_id,
+            Err(err) => Ok(Self::visual_from_config(
+                fallback_cfg,
                 available_kits,
-                device_query,
-                config_dir,
                 Some(err.to_string()),
             )),
         }
@@ -126,27 +107,16 @@ impl PlaybackController {
 
     /// Creates a monotonic-clock visual-only controller (zero audio hardware required).
     pub fn visual_only(tempo: Tempo, bar: Bar, unavailable_reason: Option<String>) -> Self {
-        Self::visual_with_meta(
-            tempo,
-            bar,
-            MixVolumes::default(),
-            BuiltinKit::default().id().to_owned(),
+        Self::visual_from_config(
+            EngineConfig::new(tempo, bar),
             list_kits(None),
-            None,
-            None,
             unavailable_reason,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn visual_with_meta(
-        tempo: Tempo,
-        bar: Bar,
-        mix: MixVolumes,
-        kit_id: String,
+    fn visual_from_config(
+        cfg: EngineConfig,
         available_kits: Vec<KitInfo>,
-        device_query: Option<String>,
-        config_dir: Option<PathBuf>,
         unavailable_reason: Option<String>,
     ) -> Self {
         let mode = match unavailable_reason {
@@ -154,18 +124,18 @@ impl PlaybackController {
             None => OutputMode::VisualOnly,
         };
         Self {
-            driver: Driver::Visual(Box::new(VisualClock::new(tempo, bar))),
+            driver: Driver::Visual(Box::new(VisualClock::new(cfg.tempo, cfg.bar))),
             mode,
-            tempo,
-            active_bar: bar,
+            tempo: cfg.tempo,
+            active_bar: cfg.bar,
             pending: None,
             playing: false,
             muted: false,
-            mix: mix.clamped(),
-            kit_id,
+            mix: cfg.mix.clamped(),
+            kit_id: cfg.kit_name,
             available_kits,
-            device_query,
-            config_dir,
+            device_query: cfg.device_name,
+            config_dir: cfg.config_dir,
         }
     }
 

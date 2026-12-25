@@ -2,67 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+pub use crate::config::Action;
 use crate::config::{KeySpec, KeySpecCode};
-
-/// Semantic user actions dispatched by the TUI keymap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Action {
-    TogglePlay,
-    TempoUp,
-    TempoDown,
-    TempoUpCoarse,
-    TempoDownCoarse,
-    TempoUpFine,
-    TempoDownFine,
-    EnterTempo,
-    TapTempo,
-    ToggleMute,
-    TogglePendulum,
-    OpenThemePicker,
-    FocusMetronome,
-    FocusRhythm,
-    FocusSound,
-    NextPane,
-    PrevPane,
-    PaneLeft,
-    PaneDown,
-    PaneUp,
-    PaneRight,
-    ToggleHelp,
-    Quit,
-}
-
-impl Action {
-    /// Looks up an [`Action`] by its canonical `config.toml` `[keymap]` name.
-    pub fn from_config_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "toggle_play" => Some(Self::TogglePlay),
-            "tempo_up" => Some(Self::TempoUp),
-            "tempo_down" => Some(Self::TempoDown),
-            "tempo_up_coarse" => Some(Self::TempoUpCoarse),
-            "tempo_down_coarse" => Some(Self::TempoDownCoarse),
-            "tempo_up_fine" => Some(Self::TempoUpFine),
-            "tempo_down_fine" => Some(Self::TempoDownFine),
-            "enter_tempo" => Some(Self::EnterTempo),
-            "tap_tempo" => Some(Self::TapTempo),
-            "toggle_mute" => Some(Self::ToggleMute),
-            "toggle_pendulum" => Some(Self::TogglePendulum),
-            "open_theme_picker" => Some(Self::OpenThemePicker),
-            "focus_metronome" => Some(Self::FocusMetronome),
-            "focus_rhythm" => Some(Self::FocusRhythm),
-            "focus_sound" => Some(Self::FocusSound),
-            "next_pane" => Some(Self::NextPane),
-            "prev_pane" => Some(Self::PrevPane),
-            "pane_left" => Some(Self::PaneLeft),
-            "pane_down" => Some(Self::PaneDown),
-            "pane_up" => Some(Self::PaneUp),
-            "pane_right" => Some(Self::PaneRight),
-            "toggle_help" => Some(Self::ToggleHelp),
-            "quit" => Some(Self::Quit),
-            _ => None,
-        }
-    }
-}
 
 /// Normalized key combination used as a lookup key in [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,6 +51,29 @@ impl KeyBinding {
         Self { code, modifiers }
     }
 
+    /// Converts this [`KeyBinding`] back to a [`KeySpec`] when representable.
+    pub fn to_spec(self) -> Option<KeySpec> {
+        let code = match self.code {
+            KeyCode::Char(c) => KeySpecCode::Char(c),
+            KeyCode::Enter => KeySpecCode::Enter,
+            KeyCode::Esc => KeySpecCode::Esc,
+            KeyCode::Tab => KeySpecCode::Tab,
+            KeyCode::BackTab => KeySpecCode::BackTab,
+            KeyCode::Backspace => KeySpecCode::Backspace,
+            KeyCode::Up => KeySpecCode::Up,
+            KeyCode::Down => KeySpecCode::Down,
+            KeyCode::Left => KeySpecCode::Left,
+            KeyCode::Right => KeySpecCode::Right,
+            _ => return None,
+        };
+        Some(KeySpec {
+            code,
+            ctrl: self.modifiers.contains(KeyModifiers::CONTROL),
+            alt: self.modifiers.contains(KeyModifiers::ALT),
+            shift: self.modifiers.contains(KeyModifiers::SHIFT),
+        })
+    }
+
     /// Normalizes a raw `crossterm` [`KeyEvent`] into a lookup [`KeyBinding`].
     ///
     /// Printable characters and `BackTab` ignore `SHIFT` because terminals vary on whether
@@ -127,31 +91,10 @@ impl KeyBinding {
 
     /// Concise human-readable label for help overlays and footer key hints.
     pub fn display_label(self) -> String {
-        let mut out = String::new();
-        if self.modifiers.contains(KeyModifiers::CONTROL) {
-            out.push_str("C-");
+        match self.to_spec() {
+            Some(spec) => spec.to_string(),
+            None => format!("{:?}", self.code),
         }
-        if self.modifiers.contains(KeyModifiers::ALT) {
-            out.push_str("A-");
-        }
-        if self.modifiers.contains(KeyModifiers::SHIFT) {
-            out.push_str("S-");
-        }
-        match self.code {
-            KeyCode::Char(' ') => out.push_str("Space"),
-            KeyCode::Char(c) => out.push(c),
-            KeyCode::Enter => out.push_str("Enter"),
-            KeyCode::Esc => out.push_str("Esc"),
-            KeyCode::Tab => out.push_str("Tab"),
-            KeyCode::BackTab => out.push_str("S-Tab"),
-            KeyCode::Backspace => out.push_str("Bksp"),
-            KeyCode::Up => out.push('↑'),
-            KeyCode::Down => out.push('↓'),
-            KeyCode::Left => out.push('←'),
-            KeyCode::Right => out.push('→'),
-            other => out.push_str(&format!("{other:?}")),
-        }
-        out
     }
 }
 
@@ -164,14 +107,11 @@ pub struct Keymap {
 
 impl Keymap {
     /// Builds a [`Keymap`] starting from built-in defaults and applying user overrides from `config.toml`.
-    pub fn from_config(overrides: &BTreeMap<String, Vec<KeySpec>>) -> Self {
+    pub fn from_config(overrides: &BTreeMap<Action, Vec<KeySpec>>) -> Self {
         let mut km = Self::default();
-        for (name, specs) in overrides {
-            if let Some(action) = Action::from_config_name(name) {
-                let keys: Vec<KeyBinding> =
-                    specs.iter().copied().map(KeyBinding::from_spec).collect();
-                km.set_action_keys(action, keys);
-            }
+        for (&action, specs) in overrides {
+            let keys: Vec<KeyBinding> = specs.iter().copied().map(KeyBinding::from_spec).collect();
+            km.set_action_keys(action, keys);
         }
         km
     }
@@ -242,7 +182,7 @@ impl Default for Keymap {
         km.insert_default(Action::ToggleMute, &[KeyBinding::char('m')]);
         km.insert_default(Action::TapTempo, &[KeyBinding::char('t')]);
 
-        // Tempo ±1 BPM (also local j/k navigation in secondary panes)
+        // Tempo ±1 BPM
         km.insert_default(
             Action::TempoUp,
             &[
@@ -390,12 +330,12 @@ mod tests {
     #[test]
     fn config_overrides_remap_actions_and_update_display_labels() {
         let mut overrides = BTreeMap::new();
-        overrides.insert("toggle_play".to_owned(), vec![KeySpec::parse("p").unwrap()]);
+        overrides.insert(Action::TogglePlay, vec![KeySpec::parse("p").unwrap()]);
         overrides.insert(
-            "open_theme_picker".to_owned(),
+            Action::OpenThemePicker,
             vec![KeySpec::parse("ctrl+t").unwrap()],
         );
-        overrides.insert("quit".to_owned(), vec![KeySpec::parse("Q").unwrap()]);
+        overrides.insert(Action::Quit, vec![KeySpec::parse("Q").unwrap()]);
 
         let km = Keymap::from_config(&overrides);
         assert_eq!(

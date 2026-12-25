@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::config::keymap::{KNOWN_ACTIONS, KeySpec};
+use crate::config::keymap::{Action, KeySpec};
 use crate::config::paths::config_file;
 use crate::config::theme::{ThemeOverride, ThemePalette, builtin_themes, resolve_themes};
 
-/// Initial visualizer style configured in `config.toml`.
+/// Initial visualizer style configured in `config.toml` or via `--visualizer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VisualizerStyle {
     /// Continuous sweep playhead + Unicode Braille pendulum arc.
@@ -20,7 +21,15 @@ pub enum VisualizerStyle {
 }
 
 impl VisualizerStyle {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub const fn shows_pendulum(self) -> bool {
+        matches!(self, Self::Pendulum)
+    }
+}
+
+impl FromStr for VisualizerStyle {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pendulum" => Ok(Self::Pendulum),
             "sweep" => Ok(Self::Sweep),
@@ -28,10 +37,6 @@ impl VisualizerStyle {
                 "invalid visualizer '{raw}': expected 'pendulum' or 'sweep'"
             )),
         }
-    }
-
-    pub const fn shows_pendulum(self) -> bool {
-        matches!(self, Self::Pendulum)
     }
 }
 
@@ -104,7 +109,7 @@ pub struct AppConfig {
     pub kit: Option<String>,
     pub device: Option<String>,
     pub visualizer: VisualizerStyle,
-    pub keymap: BTreeMap<String, Vec<KeySpec>>,
+    pub keymap: BTreeMap<Action, Vec<KeySpec>>,
 }
 
 impl Default for AppConfig {
@@ -187,32 +192,33 @@ pub fn parse_config_toml(content: &str, source: &str) -> Result<AppConfig, Confi
     let themes = resolve_themes(&raw.themes, source)?;
 
     let visualizer = match raw.visualizer.as_deref() {
-        Some(v) => VisualizerStyle::parse(v).map_err(|detail| ConfigError::InvalidField {
-            origin: source.to_owned(),
-            field: "visualizer".to_owned(),
-            detail,
-        })?,
+        Some(v) => v
+            .parse::<VisualizerStyle>()
+            .map_err(|detail| ConfigError::InvalidField {
+                origin: source.to_owned(),
+                field: "visualizer".to_owned(),
+                detail,
+            })?,
         None => VisualizerStyle::default(),
     };
 
     let mut keymap = BTreeMap::new();
-    for (action, binding_val) in raw.keymap {
-        let normalized_action = action.trim().to_ascii_lowercase();
-        if !KNOWN_ACTIONS.contains(&normalized_action.as_str()) {
+    for (action_name, binding_val) in raw.keymap {
+        let Some(action) = Action::from_config_name(&action_name) else {
             return Err(ConfigError::InvalidField {
                 origin: source.to_owned(),
-                field: format!("keymap.{action}"),
+                field: format!("keymap.{action_name}"),
                 detail: format!(
-                    "unknown keymap action '{action}' (valid actions: {})",
-                    KNOWN_ACTIONS.join(", ")
+                    "unknown keymap action '{action_name}' (valid actions: {})",
+                    Action::valid_names_list()
                 ),
             });
-        }
+        };
         let raw_keys = binding_val.into_vec();
         if raw_keys.is_empty() {
             return Err(ConfigError::InvalidField {
                 origin: source.to_owned(),
-                field: format!("keymap.{action}"),
+                field: format!("keymap.{action_name}"),
                 detail: "expected at least one key binding".to_owned(),
             });
         }
@@ -220,12 +226,12 @@ pub fn parse_config_toml(content: &str, source: &str) -> Result<AppConfig, Confi
         for raw_key in raw_keys {
             let spec = KeySpec::parse(&raw_key).map_err(|detail| ConfigError::InvalidField {
                 origin: source.to_owned(),
-                field: format!("keymap.{action}"),
+                field: format!("keymap.{action_name}"),
                 detail,
             })?;
             parsed_keys.push(spec);
         }
-        keymap.insert(normalized_action, parsed_keys);
+        keymap.insert(action, parsed_keys);
     }
 
     let theme = raw
@@ -315,9 +321,9 @@ open_theme_picker = "ctrl+t"
         let cli_override = cfg.resolve_theme(Some("tokyonight")).unwrap();
         assert_eq!(cli_override.name, "tokyonight");
 
-        assert_eq!(cfg.keymap["toggle_play"].len(), 1);
-        assert_eq!(cfg.keymap["tempo_up"].len(), 2);
-        assert_eq!(cfg.keymap["open_theme_picker"][0].to_string(), "C-t");
+        assert_eq!(cfg.keymap[&Action::TogglePlay].len(), 1);
+        assert_eq!(cfg.keymap[&Action::TempoUp].len(), 2);
+        assert_eq!(cfg.keymap[&Action::OpenThemePicker][0].to_string(), "C-t");
     }
 
     #[test]

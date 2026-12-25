@@ -381,38 +381,67 @@ impl App {
                     self.should_quit = true;
                     return;
                 }
-                // `TempoUp` (`k`/`↑`) and `TempoDown` (`j`/`↓`) adjust Tempo in Pane 1,
-                // and navigate rows in Panes 2 and 4.
+                // In secondary panes (2/4), bare j/k/↑/↓ navigate rows even if the user
+                // remapped TempoUp/TempoDown to other keys; any other key bound to
+                // TempoUp/TempoDown still adjusts Tempo globally.
                 Action::TempoUp => {
-                    match self.focused_pane {
-                        Pane::Metronome => self.adjust_tempo(1.0),
-                        Pane::Rhythm => self.rhythm_field = self.rhythm_field.prev(),
-                        Pane::Sound => self.sound_field = self.sound_field.prev(),
+                    if self.focused_pane != Pane::Metronome
+                        && matches!(key.code, KeyCode::Char('k') | KeyCode::Up)
+                    {
+                        self.move_pane_row_prev();
+                    } else {
+                        self.adjust_tempo(1.0);
                     }
                     return;
                 }
                 Action::TempoDown => {
-                    match self.focused_pane {
-                        Pane::Metronome => self.adjust_tempo(-1.0),
-                        Pane::Rhythm => self.rhythm_field = self.rhythm_field.next(),
-                        Pane::Sound => self.sound_field = self.sound_field.next(),
+                    if self.focused_pane != Pane::Metronome
+                        && matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
+                    {
+                        self.move_pane_row_next();
+                    } else {
+                        self.adjust_tempo(-1.0);
                     }
                     return;
                 }
             }
         }
 
-        // Pane-local Vim/arrow editing controls.
+        // Pane-local Vim/arrow navigation & editing controls.
         match self.focused_pane {
             Pane::Metronome => self.handle_metronome_local_key(key),
-            Pane::Rhythm => self.handle_rhythm_local_key(key),
-            Pane::Sound => self.handle_sound_local_key(key),
+            Pane::Rhythm => match key.code {
+                KeyCode::Char('k') | KeyCode::Up => self.move_pane_row_prev(),
+                KeyCode::Char('j') | KeyCode::Down => self.move_pane_row_next(),
+                _ => self.handle_rhythm_local_key(key),
+            },
+            Pane::Sound => match key.code {
+                KeyCode::Char('k') | KeyCode::Up => self.move_pane_row_prev(),
+                KeyCode::Char('j') | KeyCode::Down => self.move_pane_row_next(),
+                _ => self.handle_sound_local_key(key),
+            },
+        }
+    }
+
+    fn move_pane_row_prev(&mut self) {
+        match self.focused_pane {
+            Pane::Rhythm => self.rhythm_field = self.rhythm_field.prev(),
+            Pane::Sound => self.sound_field = self.sound_field.prev(),
+            Pane::Metronome => {}
+        }
+    }
+
+    fn move_pane_row_next(&mut self) {
+        match self.focused_pane {
+            Pane::Rhythm => self.rhythm_field = self.rhythm_field.next(),
+            Pane::Sound => self.sound_field = self.sound_field.next(),
+            Pane::Metronome => {}
         }
     }
 
     fn move_pane_left(&mut self) {
         self.focused_pane = match self.focused_pane {
-            Pane::Metronome => Pane::Sound,
+            Pane::Metronome => Pane::Metronome,
             Pane::Rhythm | Pane::Sound => Pane::Metronome,
         };
     }
@@ -437,10 +466,8 @@ impl App {
     }
 
     fn handle_metronome_local_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('l') | KeyCode::Right => self.focused_pane = Pane::Rhythm,
-            KeyCode::Char('h') | KeyCode::Left => self.focused_pane = Pane::Sound,
-            _ => {}
+        if matches!(key.code, KeyCode::Char('l') | KeyCode::Right) {
+            self.move_pane_right();
         }
     }
 
@@ -842,7 +869,7 @@ impl App {
 
 /// Returns curated musical [`Grouping`] options for a Bar of `pulse_count` base pulses.
 fn grouping_candidates(pulse_count: u8) -> Vec<Grouping> {
-    let presets: &[&str] = match pulse_count {
+    let common_groupings: &[&str] = match pulse_count {
         5 => &["3+2", "2+3"],
         6 => &["3+3", "2+2+2"],
         7 => &["2+2+3", "2+3+2", "3+2+2"],
@@ -854,7 +881,10 @@ fn grouping_candidates(pulse_count: u8) -> Vec<Grouping> {
         _ => &[],
     };
 
-    let mut out: Vec<Grouping> = presets.iter().filter_map(|raw| raw.parse().ok()).collect();
+    let mut out: Vec<Grouping> = common_groupings
+        .iter()
+        .filter_map(|raw| raw.parse().ok())
+        .collect();
     let simple_parts = vec![1u8; usize::from(pulse_count.max(1))];
     if let Ok(simple) = Grouping::new(&simple_parts)
         && !out.contains(&simple)
@@ -1145,5 +1175,40 @@ mod tests {
         app.handle_key(press(KeyCode::Enter));
         assert!(app.theme_picker().is_none());
         assert_eq!(app.theme().name, "tokyonight");
+    }
+
+    #[test]
+    fn remapping_tempo_keys_preserves_pane_row_navigation() {
+        use crate::config::KeySpec;
+        use std::collections::BTreeMap;
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(Action::TempoUp, vec![KeySpec::parse("w").unwrap()]);
+        overrides.insert(Action::TempoDown, vec![KeySpec::parse("s").unwrap()]);
+        let keymap = Keymap::from_config(&overrides);
+        let controller = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        let mut app = App::with_options(
+            controller,
+            TuiOptions {
+                keymap,
+                ..TuiOptions::default()
+            },
+        );
+
+        app.handle_key(press(KeyCode::Char('2')));
+        assert_eq!(app.focused_pane(), Pane::Rhythm);
+        assert_eq!(app.rhythm_field(), RhythmField::Meter);
+
+        // j/k still navigate rows in Pane 2 even though TempoUp/Down were remapped to w/s.
+        app.handle_key(press(KeyCode::Char('j')));
+        assert_eq!(app.rhythm_field(), RhythmField::Grouping);
+        app.handle_key(press(KeyCode::Char('k')));
+        assert_eq!(app.rhythm_field(), RhythmField::Meter);
+
+        // Remapped w/s adjust Tempo even while Pane 2 is focused.
+        app.handle_key(press(KeyCode::Char('w')));
+        assert_eq!(app.controller().tempo().bpm(), 121.0);
+        app.handle_key(press(KeyCode::Char('s')));
+        assert_eq!(app.controller().tempo().bpm(), 120.0);
     }
 }

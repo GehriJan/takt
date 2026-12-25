@@ -102,7 +102,9 @@ fn run_interactive(cli: Cli) -> Result<(), String> {
         themes,
         active_theme_index,
         keymap,
-        show_pendulum: setup.app_config.visualizer.shows_pendulum(),
+        show_pendulum: cli
+            .resolved_visualizer(setup.app_config.visualizer)
+            .shows_pendulum(),
         initial_notice: setup.swing_notice,
     };
 

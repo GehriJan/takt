@@ -1,6 +1,7 @@
 use clap::Parser;
 
 use crate::audio::{BuiltinKit, MixVolumes};
+use crate::config::VisualizerStyle;
 use crate::domain::{
     Accent, Bar, BeatUnit, DomainError, Grouping, Meter, Subdivision, Swing, Tempo,
 };
@@ -76,6 +77,10 @@ pub struct Cli {
     #[arg(long, value_name = "NAME")]
     pub theme: Option<String>,
 
+    /// Visual metronome style: pendulum (sweep + Braille pendulum arc) or sweep (sweep only).
+    #[arg(long, value_name = "STYLE", value_parser = parse_visualizer)]
+    pub visualizer: Option<VisualizerStyle>,
+
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
     pub headless: bool,
@@ -102,6 +107,11 @@ impl Cli {
     /// Returns the requested audio output device, falling back to `config_default`.
     pub fn resolved_device<'a>(&'a self, config_default: Option<&'a str>) -> Option<String> {
         self.device.as_deref().or(config_default).map(str::to_owned)
+    }
+
+    /// Returns the requested [`VisualizerStyle`], falling back to `config_default`.
+    pub fn resolved_visualizer(&self, config_default: VisualizerStyle) -> VisualizerStyle {
+        self.visualizer.unwrap_or(config_default)
     }
 
     /// Returns the resolved Master / Beat / Subdivision mix gains.
@@ -152,6 +162,10 @@ where
     T: std::str::FromStr<Err = DomainError>,
 {
     raw.parse().map_err(|err: DomainError| err.to_string())
+}
+
+fn parse_visualizer(raw: &str) -> Result<VisualizerStyle, String> {
+    raw.parse()
 }
 
 fn parse_volume(raw: &str) -> Result<f32, String> {
@@ -307,6 +321,8 @@ mod tests {
             "--visual-only",
             "--theme",
             "gruvbox-dark",
+            "--visualizer",
+            "sweep",
             "110",
             "3/4",
         ])
@@ -314,8 +330,13 @@ mod tests {
         assert!(visual.visual_only);
         assert!(!visual.headless);
         assert_eq!(visual.theme.as_deref(), Some("gruvbox-dark"));
+        assert_eq!(
+            visual.resolved_visualizer(VisualizerStyle::Pendulum),
+            VisualizerStyle::Sweep
+        );
         assert_eq!(visual.resolved_tempo().bpm(), 110.0);
 
+        assert!(Cli::try_parse_from(["takt", "--visualizer", "oscilloscope"]).is_err());
         assert!(Cli::try_parse_from(["takt", "--headless", "--visual-only"]).is_err());
     }
 

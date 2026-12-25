@@ -1,5 +1,108 @@
 use std::fmt;
 
+/// Canonical semantic actions remappable in `config.toml` `[keymap]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Action {
+    TogglePlay,
+    TempoUp,
+    TempoDown,
+    TempoUpCoarse,
+    TempoDownCoarse,
+    TempoUpFine,
+    TempoDownFine,
+    EnterTempo,
+    TapTempo,
+    ToggleMute,
+    TogglePendulum,
+    OpenThemePicker,
+    FocusMetronome,
+    FocusRhythm,
+    FocusSound,
+    NextPane,
+    PrevPane,
+    PaneLeft,
+    PaneDown,
+    PaneUp,
+    PaneRight,
+    ToggleHelp,
+    Quit,
+}
+
+impl Action {
+    /// All supported actions in canonical order.
+    pub const ALL: [Self; 23] = [
+        Self::TogglePlay,
+        Self::TempoUp,
+        Self::TempoDown,
+        Self::TempoUpCoarse,
+        Self::TempoDownCoarse,
+        Self::TempoUpFine,
+        Self::TempoDownFine,
+        Self::EnterTempo,
+        Self::TapTempo,
+        Self::ToggleMute,
+        Self::TogglePendulum,
+        Self::OpenThemePicker,
+        Self::FocusMetronome,
+        Self::FocusRhythm,
+        Self::FocusSound,
+        Self::NextPane,
+        Self::PrevPane,
+        Self::PaneLeft,
+        Self::PaneDown,
+        Self::PaneUp,
+        Self::PaneRight,
+        Self::ToggleHelp,
+        Self::Quit,
+    ];
+
+    /// Canonical `config.toml` `[keymap]` field name for this action.
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Self::TogglePlay => "toggle_play",
+            Self::TempoUp => "tempo_up",
+            Self::TempoDown => "tempo_down",
+            Self::TempoUpCoarse => "tempo_up_coarse",
+            Self::TempoDownCoarse => "tempo_down_coarse",
+            Self::TempoUpFine => "tempo_up_fine",
+            Self::TempoDownFine => "tempo_down_fine",
+            Self::EnterTempo => "enter_tempo",
+            Self::TapTempo => "tap_tempo",
+            Self::ToggleMute => "toggle_mute",
+            Self::TogglePendulum => "toggle_pendulum",
+            Self::OpenThemePicker => "open_theme_picker",
+            Self::FocusMetronome => "focus_metronome",
+            Self::FocusRhythm => "focus_rhythm",
+            Self::FocusSound => "focus_sound",
+            Self::NextPane => "next_pane",
+            Self::PrevPane => "prev_pane",
+            Self::PaneLeft => "pane_left",
+            Self::PaneDown => "pane_down",
+            Self::PaneUp => "pane_up",
+            Self::PaneRight => "pane_right",
+            Self::ToggleHelp => "toggle_help",
+            Self::Quit => "quit",
+        }
+    }
+
+    /// Parses a `config.toml` `[keymap]` action name (case-insensitive).
+    pub fn from_config_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|action| action.config_name() == lower)
+    }
+
+    /// Comma-separated list of all valid action names for error diagnostics.
+    pub fn valid_names_list() -> String {
+        Self::ALL
+            .iter()
+            .map(|a| a.config_name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// Backend-agnostic key code parsed from `config.toml` `[keymap]` entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeySpecCode {
@@ -33,7 +136,7 @@ impl KeySpec {
             return Err("empty key binding".to_owned());
         }
 
-        // Special case: bare "+" is the plus character itself, and "ctrl++" / "alt++" has "+" as key.
+        // Bare "+" is the plus character itself; "ctrl++" / "alt++" has "+" as the key.
         let (mod_part, key_part) = if trimmed == "+" {
             ("", "+")
         } else if let Some(prefix) = trimmed.strip_suffix("++") {
@@ -137,33 +240,6 @@ impl fmt::Display for KeySpec {
     }
 }
 
-/// Canonical `[keymap]` action names accepted in `config.toml`.
-pub const KNOWN_ACTIONS: &[&str] = &[
-    "toggle_play",
-    "tempo_up",
-    "tempo_down",
-    "tempo_up_coarse",
-    "tempo_down_coarse",
-    "tempo_up_fine",
-    "tempo_down_fine",
-    "enter_tempo",
-    "tap_tempo",
-    "toggle_mute",
-    "toggle_pendulum",
-    "open_theme_picker",
-    "focus_metronome",
-    "focus_rhythm",
-    "focus_sound",
-    "next_pane",
-    "prev_pane",
-    "pane_left",
-    "pane_down",
-    "pane_up",
-    "pane_right",
-    "toggle_help",
-    "quit",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +273,12 @@ mod tests {
 
         assert!(KeySpec::parse("hyper+x").is_err());
         assert!(KeySpec::parse("f99").is_err());
+    }
+
+    #[test]
+    fn action_roundtrips_with_config_name() {
+        for action in Action::ALL {
+            assert_eq!(Action::from_config_name(action.config_name()), Some(action));
+        }
     }
 }

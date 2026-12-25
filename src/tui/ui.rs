@@ -4,13 +4,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::domain::{Accent, Bar, PlaybackSnapshot};
+use crate::domain::{Bar, PlaybackSnapshot};
 use crate::tui::app::{App, InputKind, Pane, RhythmField, SoundField};
 use crate::tui::backend::OutputMode;
 use crate::tui::keymap::Action;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
-    BIG_FONT_HEIGHT, big_text_width, render_bar_timeline, render_big_text, render_pendulum,
+    BIG_FONT_HEIGHT, accent_glyph, accent_tier_color, big_text_width, render_bar_timeline,
+    render_big_text, render_pendulum,
 };
 
 /// Minimum supported terminal dimensions before showing the resize notice.
@@ -364,12 +365,7 @@ fn render_rhythm_pane(frame: &mut Frame, area: Rect, app: &App) {
     let end_pulse = (start_pulse + max_chips).min(pulse_count);
     for p in start_pulse..end_pulse {
         let acc = bar.accent_at(p as u8);
-        let sym = match acc {
-            Accent::Strong => "█",
-            Accent::Medium => "▆",
-            Accent::Soft => "▃",
-            Accent::Mute => "·",
-        };
+        let sym = accent_glyph(acc).to_string();
         let is_cur = accents_sel && p == cursor;
         let mut style = Style::default().fg(accent_tier_color(acc, theme));
         if is_cur {
@@ -418,7 +414,7 @@ fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let selected = app.sound_field();
-    let bar_w = usize::from(inner.width.saturating_sub(21)).clamp(6, 16);
+    let bar_w = usize::from(inner.width.saturating_sub(23)).clamp(6, 16);
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
 
@@ -474,13 +470,17 @@ fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
     let vol_rows = [
         (SoundField::MasterVolume, "Master", mix.master),
         (SoundField::BeatVolume, "Beat", mix.beat),
-        (SoundField::SubdivisionVolume, "Subdiv", mix.subdivision),
+        (
+            SoundField::SubdivisionVolume,
+            "Subdivision",
+            mix.subdivision,
+        ),
     ];
     for (field, label, gain) in vol_rows {
         let is_sel = focused && selected == field;
         let pct = (gain * 100.0).round() as u16;
         let filled = ((gain / 2.0).clamp(0.0, 1.0) * bar_w as f32).round() as usize;
-        let meter = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+        let level_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
         let label_style = if is_sel {
             Style::default()
                 .fg(theme.border_focused)
@@ -497,8 +497,8 @@ fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
         };
         lines.push(Line::from(vec![
             Span::styled(if is_sel { "▸ " } else { "  " }, label_style),
-            Span::styled(format!("{label:<11}"), label_style),
-            Span::styled(meter, Style::default().fg(bar_color)),
+            Span::styled(format!("{label:<12}"), label_style),
+            Span::styled(level_bar, Style::default().fg(bar_color)),
             Span::styled(
                 format!(" {pct:>3}%"),
                 Style::default().fg(theme.text).add_modifier(if is_sel {
@@ -567,13 +567,21 @@ fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn accent_tier_color(accent: Accent, theme: &Theme) -> Color {
-    match accent {
-        Accent::Strong => theme.accent_strong,
-        Accent::Medium => theme.accent_medium,
-        Accent::Soft => theme.accent_soft,
-        Accent::Mute => theme.accent_mute,
+fn modal_block(title: &str, theme: &Theme) -> Block<'static> {
+    let mut style = Style::default().fg(theme.text);
+    if theme.surface != Color::Reset {
+        style = style.bg(theme.surface);
     }
+    Block::default()
+        .borders(Borders::ALL)
+        .style(style)
+        .border_style(Style::default().fg(theme.border_focused))
+        .title(Span::styled(
+            title.to_owned(),
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD),
+        ))
 }
 
 fn describe_bar_short(bar: &Bar) -> String {
@@ -967,15 +975,7 @@ fn render_text_input_modal(frame: &mut Frame, area: Rect, app: &App) {
     let modal = centered_rect(area, modal_w, modal_h);
 
     frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border_focused))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(theme.border_focused)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(title, theme);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -1016,16 +1016,7 @@ fn render_theme_picker_modal(frame: &mut Frame, area: Rect, app: &App) {
     let modal = centered_rect(area, modal_w, modal_h);
 
     frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .style(Style::default().bg(theme.background).fg(theme.text))
-        .border_style(Style::default().fg(theme.border_focused))
-        .title(Span::styled(
-            " Color Theme (live preview) ",
-            Style::default()
-                .fg(theme.border_focused)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" Color Theme (live preview) ", theme);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -1096,16 +1087,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
     let modal = centered_rect(area, modal_w, modal_h);
 
     frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .style(Style::default().bg(theme.background).fg(theme.text))
-        .border_style(Style::default().fg(theme.border_focused))
-        .title(Span::styled(
-            " takt — Keyboard Controls ",
-            Style::default()
-                .fg(theme.border_focused)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" takt — Keyboard Controls ", theme);
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
@@ -1121,7 +1103,18 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
         km.primary_key(Action::FocusRhythm),
         km.primary_key(Action::FocusSound),
     );
-    let next_pane = km.primary_key(Action::NextPane);
+    let cycle_panes = format!(
+        "{}/{}",
+        km.primary_key(Action::NextPane),
+        km.primary_key(Action::PrevPane),
+    );
+    let dir_panes = format!(
+        "{}/{}/{}/{}",
+        km.primary_key(Action::PaneLeft),
+        km.primary_key(Action::PaneDown),
+        km.primary_key(Action::PaneUp),
+        km.primary_key(Action::PaneRight),
+    );
     let tempo_up = km.keys_label(Action::TempoUp, 2);
     let tempo_down = km.keys_label(Action::TempoDown, 2);
     let coarse = format!(
@@ -1145,7 +1138,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
     let lines: Vec<Line<'static>> = if compact {
         let rows: Vec<(String, String)> = vec![
             (play, "Play / Stop".to_owned()),
-            (panes, format!("Panes ({next_pane} / C-hjkl)")),
+            (panes, format!("Panes ({cycle_panes})")),
             (
                 format!(
                     "{}/{}",
@@ -1162,10 +1155,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
                 format!("{mute}/{pendulum}/{theme_key}"),
                 "Mute / Pendulum / Theme".to_owned(),
             ),
-            (
-                format!("{help} / {}", km.primary_key(Action::Quit)),
-                "Help / Quit (Ctrl-C)".to_owned(),
-            ),
+            (format!("{help} / {quit}"), "Help / Quit".to_owned()),
         ];
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
@@ -1182,39 +1172,39 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
         )));
         out
     } else {
-        let rows: Vec<(String, &'static str)> = vec![
-            (play, "Play / Stop"),
-            (panes, "Focus Metronome / Rhythm / Sound pane"),
-            (
-                format!("{next_pane} / {}", km.primary_key(Action::PaneLeft)),
-                "Cycle or move between panes (C-h/j/k/l)",
-            ),
+        let rows: Vec<(String, String)> = vec![
+            (play, "Play / Stop".to_owned()),
+            (panes, "Focus Metronome / Rhythm / Sound pane".to_owned()),
+            (cycle_panes, format!("Cycle panes (move: {dir_panes})")),
             (
                 format!("{tempo_up}  {tempo_down}"),
-                "Tempo ±1 BPM (Pane 1) or select row (2/4)",
+                "Tempo ±1 BPM (Pane 1) · j/k select row (2/4)".to_owned(),
             ),
             (
                 "h/←  l/→".to_owned(),
-                "Adjust field / select Accent pulse (2/4)",
+                "Adjust field / select Accent pulse (2/4)".to_owned(),
             ),
             (
                 "Enter / a / r".to_owned(),
-                "Edit Meter/Grouping · cycle/reset Accents",
+                "Edit Meter/Grouping · cycle/reset Accents".to_owned(),
             ),
-            (format!("{coarse}  {fine}"), "Tempo ±5 / ±0.1 BPM (global)"),
+            (
+                format!("{coarse}  {fine}"),
+                "Tempo ±5 / ±0.1 BPM (global)".to_owned(),
+            ),
             (
                 format!("{bpm} / {tap}"),
-                "Enter exact Tempo / Tap Tempo (2.5s reset)",
+                "Enter exact Tempo / Tap Tempo (2.5s reset)".to_owned(),
             ),
             (
                 format!("{mute} / R"),
-                "Mute audio / Reconnect audio device (Pane 4)",
+                "Mute audio / Reconnect audio device (Pane 4)".to_owned(),
             ),
             (
                 format!("{pendulum} / {theme_key}"),
-                "Toggle Pendulum arc / Open Color Theme picker",
+                "Toggle Pendulum arc / Open Color Theme picker".to_owned(),
             ),
-            (format!("{help} / {quit}"), "Help / Quit"),
+            (format!("{help} / {quit}"), "Help / Quit".to_owned()),
         ];
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
@@ -1378,8 +1368,9 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut overrides = BTreeMap::new();
-        overrides.insert("toggle_play".to_owned(), vec![KeySpec::parse("p").unwrap()]);
-        overrides.insert("toggle_help".to_owned(), vec![KeySpec::parse("H").unwrap()]);
+        overrides.insert(Action::TogglePlay, vec![KeySpec::parse("p").unwrap()]);
+        overrides.insert(Action::ToggleHelp, vec![KeySpec::parse("H").unwrap()]);
+        overrides.insert(Action::PaneRight, vec![KeySpec::parse("alt+l").unwrap()]);
         let keymap = Keymap::from_config(&overrides);
         let controller = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
         let mut app = App::with_options(
@@ -1394,5 +1385,6 @@ mod tests {
         let help_screen = render_to_string(&app, 80, 24);
         assert!(help_screen.contains("Press H or Esc to close"));
         assert!(help_screen.contains(" p "));
+        assert!(help_screen.contains("A-l"));
     }
 }

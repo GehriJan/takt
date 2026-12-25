@@ -464,12 +464,7 @@ fn render_accent_blocks(buf: &mut Buffer, area: Rect, ctx: &TimelineCtx<'_>) {
         }
 
         if height == 1 {
-            let ch = match accent {
-                Accent::Strong => '█',
-                Accent::Medium => '▆',
-                Accent::Soft => '▃',
-                Accent::Mute => '·',
-            };
+            let ch = accent_glyph(accent);
             for x in x0..fill_end {
                 if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y)) {
                     cell.set_char(ch).set_style(style);
@@ -527,6 +522,26 @@ fn render_accent_blocks(buf: &mut Buffer, area: Rect, ctx: &TimelineCtx<'_>) {
     }
 }
 
+/// Canonical compact single-cell glyph for each [`Accent`] tier.
+pub const fn accent_glyph(accent: Accent) -> char {
+    match accent {
+        Accent::Strong => '█',
+        Accent::Medium => '▆',
+        Accent::Soft => '▃',
+        Accent::Mute => '·',
+    }
+}
+
+/// Canonical resting theme color for each [`Accent`] tier.
+pub const fn accent_tier_color(accent: Accent, theme: &Theme) -> Color {
+    match accent {
+        Accent::Strong => theme.accent_strong,
+        Accent::Medium => theme.accent_medium,
+        Accent::Soft => theme.accent_soft,
+        Accent::Mute => theme.accent_mute,
+    }
+}
+
 fn accent_color(accent: Accent, is_active: bool, is_flash: bool, theme: &Theme) -> Color {
     if is_flash {
         return theme.flash;
@@ -538,12 +553,7 @@ fn accent_color(accent: Accent, is_active: bool, is_flash: bool, theme: &Theme) 
             theme.playhead
         };
     }
-    match accent {
-        Accent::Strong => theme.accent_strong,
-        Accent::Medium => theme.accent_medium,
-        Accent::Soft => theme.accent_soft,
-        Accent::Mute => theme.accent_mute,
-    }
+    accent_tier_color(accent, theme)
 }
 
 fn render_subdivision_row(buf: &mut Buffer, row: Rect, ctx: &TimelineCtx<'_>) {
