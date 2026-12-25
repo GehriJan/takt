@@ -8,8 +8,7 @@ use crate::tui::app::{App, Pane, RhythmField, SoundField};
 use crate::tui::backend::OutputMode;
 use crate::tui::widgets::{accent_glyph, accent_tier_color};
 
-use super::rehearsal::pane_block;
-use super::truncate_label;
+use super::pane_block;
 
 pub(super) fn render_rhythm_pane(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
@@ -331,6 +330,19 @@ pub(super) fn render_setlist_pane(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 pub(super) fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {

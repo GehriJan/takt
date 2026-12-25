@@ -88,12 +88,12 @@ impl RhythmField {
         Self::Accents,
     ];
 
-    pub(super) fn next(self) -> Self {
+    fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub(super) fn prev(self) -> Self {
+    fn prev(self) -> Self {
         let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
@@ -118,12 +118,12 @@ impl SoundField {
         Self::AudioDevice,
     ];
 
-    pub(super) fn next(self) -> Self {
+    fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub(super) fn prev(self) -> Self {
+    fn prev(self) -> Self {
         let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
@@ -313,7 +313,7 @@ impl App {
         self.clamp_accent_cursor();
     }
 
-    pub(super) fn adjust_tempo(&mut self, delta_bpm: f64) {
+    fn adjust_tempo(&mut self, delta_bpm: f64) {
         let next = self.controller.tempo().adjusted(delta_bpm);
         self.controller.set_tempo(next);
     }

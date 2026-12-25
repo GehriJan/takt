@@ -10,11 +10,11 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::config::ViewMode;
 use crate::domain::Bar;
-use crate::tui::app::App;
+use crate::tui::app::{App, Pane};
 use crate::tui::backend::PlaybackController;
 use crate::tui::theme::Theme;
 
@@ -68,7 +68,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 }
 
-pub(super) fn pending_banner_text(ctrl: &PlaybackController) -> Option<String> {
+fn pending_banner_text(ctrl: &PlaybackController) -> Option<String> {
     if let Some(name) = ctrl.pending_preset_name() {
         return Some(format!("· NEXT BAR: {name}"));
     }
@@ -76,7 +76,7 @@ pub(super) fn pending_banner_text(ctrl: &PlaybackController) -> Option<String> {
         .map(|pending| format!("· NEXT BAR: {}", describe_bar_short(pending)))
 }
 
-pub(super) fn describe_bar_short(bar: &Bar) -> String {
+fn describe_bar_short(bar: &Bar) -> String {
     let mut out = bar.meter().to_string();
     if !bar.grouping().is_simple() {
         out.push_str(&format!(" [{}]", bar.grouping()));
@@ -90,17 +90,38 @@ pub(super) fn describe_bar_short(bar: &Bar) -> String {
     out
 }
 
-pub(super) fn truncate_label(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
+fn pane_block(pane: Pane, focused: bool, suffix: Option<&str>, theme: &Theme) -> Block<'static> {
+    let border_color = if focused {
+        theme.border_focused
+    } else {
+        theme.border
+    };
+    let mut title_spans = vec![Span::styled(
+        format!(" [{}] {} ", pane.number(), pane.title()),
+        Style::default()
+            .fg(if focused {
+                theme.border_focused
+            } else {
+                theme.text_muted
+            })
+            .add_modifier(if focused {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    )];
+    if let Some(extra) = suffix {
+        title_spans.push(Span::styled(
+            format!("{extra} "),
+            Style::default()
+                .fg(theme.pending)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
-    if max_chars <= 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(Line::from(title_spans))
 }
 
 fn render_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {

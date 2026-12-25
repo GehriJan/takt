@@ -2,16 +2,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::domain::PlaybackSnapshot;
 use crate::tui::app::{App, Pane};
-use crate::tui::theme::Theme;
 use crate::tui::widgets::{BIG_FONT_HEIGHT, render_bar_timeline, render_pendulum};
 
 use super::header::{render_big_header, render_compact_header};
 use super::panes::{render_rhythm_pane, render_setlist_pane, render_sound_pane};
-use super::pending_banner_text;
+use super::{pane_block, pending_banner_text};
 
 pub(super) fn render_rehearsal_view(
     frame: &mut Frame,
@@ -56,45 +55,6 @@ pub(super) fn render_rehearsal_view(
             Pane::Sound => render_sound_pane(frame, stacked[1], app),
         }
     }
-}
-
-pub(super) fn pane_block(
-    pane: Pane,
-    focused: bool,
-    suffix: Option<&str>,
-    theme: &Theme,
-) -> Block<'static> {
-    let border_color = if focused {
-        theme.border_focused
-    } else {
-        theme.border
-    };
-    let mut title_spans = vec![Span::styled(
-        format!(" [{}] {} ", pane.number(), pane.title()),
-        Style::default()
-            .fg(if focused {
-                theme.border_focused
-            } else {
-                theme.text_muted
-            })
-            .add_modifier(if focused {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
-    )];
-    if let Some(extra) = suffix {
-        title_spans.push(Span::styled(
-            format!("{extra} "),
-            Style::default()
-                .fg(theme.pending)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
-        .title(Line::from(title_spans))
 }
 
 fn render_pane_strip(frame: &mut Frame, area: Rect, app: &App) {
