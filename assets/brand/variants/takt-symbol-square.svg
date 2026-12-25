@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>takt symbol</title><g transform="translate(-15.36 -15.36) scale(1.12)">
+  <title id="title">takt symbol (Minimal Braun Light)</title>
+  <g id="symbol">
+    <g id="barlines" fill="#141414">
+      <rect x="46" y="32" width="48" height="192"/>
+      <rect x="118" y="32" width="20" height="192"/>
+    </g>
+    <g id="pips" fill="#E8501A">
+      <rect x="166" y="66" width="44" height="44"/>
+      <rect x="166" y="146" width="44" height="44"/>
+    </g>
+  </g>
+</g></svg>

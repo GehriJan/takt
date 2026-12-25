@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>takt symbol</title><g transform="translate(-23.3 -23.3) scale(1.182)">
+  <title id="title">takt symbol — small-size favicon cut</title>
+  <g id="symbol">
+    <g id="barlines" fill="#141414">
+      <rect x="40" y="24" width="48" height="208"/>
+      <rect x="112" y="24" width="24" height="208"/>
+    </g>
+    <g id="pips" fill="#E8501A">
+      <rect x="164" y="56" width="52" height="52"/>
+      <rect x="164" y="148" width="52" height="52"/>
+    </g>
+  </g>
+</g></svg>

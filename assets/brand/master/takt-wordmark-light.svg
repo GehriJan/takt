@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 200" width="480" height="200" role="img" aria-labelledby="title">
+  <title id="title">takt wordmark (Minimal Braun Light)</title>
+  <g id="wordmark" fill="#141414" transform="translate(39, -17)">
+    <!-- t -->
+    <path d="M18 48 H42 V94 H72 V115 H42 V165 H76 V186 H30 V174 H18 V115 H0 V94 H18 Z"/>
+    <!-- a -->
+    <path fill-rule="evenodd" d="M104 94 H178 V106 H190 V186 H106 V174 H94 V142 H106 V130 H166 V112 H104 Z M118 146 V168 H166 V146 Z"/>
+    <!-- k -->
+    <path d="M218 48 H242 V132 L280 94 H310 L266 138 L314 186 H284 L251 153 L242 162 V186 H218 Z"/>
+    <!-- t -->
+    <path d="M344 48 H368 V94 H398 V115 H368 V165 H402 V186 H356 V174 H344 V115 H326 V94 H344 Z"/>
+  </g>
+</svg>

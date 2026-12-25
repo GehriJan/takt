@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">takt symbol — reversed white (irradiation-compensated)</title>
+  <g id="symbol" fill="#FFFFFF">
+    <rect x="47" y="33" width="46" height="190"/>
+    <rect x="119" y="33" width="18" height="190"/>
+    <rect x="167" y="67" width="42" height="42"/>
+    <rect x="167" y="147" width="42" height="42"/>
+  </g>
+</svg>

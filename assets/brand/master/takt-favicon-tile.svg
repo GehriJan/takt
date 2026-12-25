@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">takt favicon tile</title>
+  <rect x="0" y="0" width="256" height="256" rx="48" fill="#FFFFFF"/>
+  <g id="symbol">
+    <g id="barlines" fill="#141414">
+      <rect x="44" y="40" width="44" height="176"/>
+      <rect x="110" y="40" width="22" height="176"/>
+    </g>
+    <g id="pips" fill="#E8501A">
+      <rect x="158" y="66" width="48" height="48"/>
+      <rect x="158" y="142" width="48" height="48"/>
+    </g>
+  </g>
+</svg>

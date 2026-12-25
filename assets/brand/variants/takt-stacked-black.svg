@@ -1,0 +1,23 @@
+<svg fill="#000000" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 360" width="400" height="360" role="img" aria-labelledby="title"><title>takt stacked logo</title>
+  <title id="title">takt stacked logo (Minimal Braun Light)</title>
+  <g id="symbol">
+    <g id="barlines" fill="#000000">
+      <rect x="138" y="40" width="36" height="144"/>
+      <rect x="192" y="40" width="16" height="144"/>
+    </g>
+    <g id="pips" fill="#000000">
+      <rect x="229" y="66" width="33" height="33"/>
+      <rect x="229" y="125" width="33" height="33"/>
+    </g>
+  </g>
+  <g id="wordmark" fill="#000000" transform="translate(49, 180) scale(0.75)">
+    <!-- t -->
+    <path d="M18 48 H42 V94 H72 V115 H42 V165 H76 V186 H30 V174 H18 V115 H0 V94 H18 Z"/>
+    <!-- a -->
+    <path fill-rule="evenodd" d="M104 94 H178 V106 H190 V186 H106 V174 H94 V142 H106 V130 H166 V112 H104 Z M118 146 V168 H166 V146 Z"/>
+    <!-- k -->
+    <path d="M218 48 H242 V132 L280 94 H310 L266 138 L314 186 H284 L251 153 L242 162 V186 H218 Z"/>
+    <!-- t -->
+    <path d="M344 48 H368 V94 H398 V115 H368 V165 H402 V186 H356 V174 H344 V115 H326 V94 H344 Z"/>
+  </g>
+</svg>

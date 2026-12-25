@@ -1,0 +1,58 @@
+{
+  "brand": "takt",
+  "tagline": "Sample-accurate TUI & CLI metronome",
+  "brief": "A single-crate Rust TUI and headless CLI metronome for solo practice, rehearsal, and live visual/audio timing. Designed for GitHub README and documentation touchpoints — precise, mechanical, subtly pixelated, and minimal in the spirit of Braun industrial design, Teenage Engineering, and uncluttered sheet music.",
+  "adjectives": [
+    "precise",
+    "mechanical",
+    "digital",
+    "minimal",
+    "engineered"
+  ],
+  "criteria": "Strictly lowercase 'takt'; legible at 16 px; zero wooden-pyramid or 5-line-staff clichés; minimal Braun-inspired palette.",
+  "industry": "software",
+  "mockups": [
+    "readme",
+    "website",
+    "favicon-tab",
+    "terminal",
+    "app-icon",
+    "social"
+  ],
+  "nav": [
+    "Docs",
+    "Install",
+    "GitHub"
+  ],
+  "brand_color": "#E8501A",
+  "tile_color": "#FFFFFF",
+  "greyscale": false,
+  "final": true,
+  "round": 2,
+  "designer": "takt brand kit",
+  "concepts": [
+    {
+      "name": "Taktstrich",
+      "symbol": "../master/takt-symbol-light.svg",
+      "lockup": "../master/takt-horizontal-light.svg",
+      "stacked": "../master/takt-stacked-light.svg",
+      "symbol_on_tile": "../master/takt-symbol-light.svg",
+      "symbol_on_dark": "../master/takt-symbol-on-dark-tile.svg",
+      "lockup_on_dark": "../master/takt-horizontal-on-dark.svg",
+      "stacked_on_dark": "../master/takt-stacked-on-dark.svg",
+      "idea": "A sheet-music start-repeat barline (||:) with quantized square repeat pips — literally 'loop the Takt' — paired with bespoke modular lowercase 'takt' lettering.",
+      "rationale": [
+        "Matte Charcoal (#141414) structural barlines + Braun Signal Orange (#E8501A) pulse pips on crisp white (#FFFFFF)",
+        "Dark-surface adaptation uses off-white (#F5F4F0) + bright signal orange (#F05A22) on #141414 dark READMEs and terminals",
+        "White-tile app icon and favicon keep the exact logo colours (#141414 + #E8501A on #FFFFFF) with a dedicated 16–32 px cut",
+        "Custom pixel-stepped lowercase wordmark (100% outlined paths, unified 24-unit stems) ensures ownable typography"
+      ]
+    }
+  ],
+  "recommendation": "Use the light mark (#141414 + #E8501A) on white/light surfaces and the dark-surface mark (#F5F4F0 + #F05A22) on dark surfaces, paired with the white-background app icon and favicon tile.",
+  "next_steps": [
+    "Embed the auto-switching light/dark banner in README.md",
+    "Copy assets/brand/web-icons/ into your docs site public/ directory and paste head-snippet.html",
+    "Keep master SVGs as the single source of truth; run trademark/reverse-image checks before wide commercial use"
+  ]
+}
