@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local pre-commit guardrail. Enable once per clone with:
+#   git config core.hooksPath .githooks
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+exec "$ROOT_DIR/scripts/check.sh" --no-pty
