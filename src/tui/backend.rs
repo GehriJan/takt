@@ -149,6 +149,7 @@ impl PlaybackController {
     ///
     /// Returns `true` if a pending Bar/Preset change was just promoted on this tick.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
+        let mut reconnected_info: Option<(String, String, String)> = None;
         match &mut self.driver {
             Driver::Visual(clock) => clock.advance_by(elapsed),
             Driver::Audio {
@@ -160,10 +161,11 @@ impl PlaybackController {
                     if *reconnect_elapsed >= RECONNECT_INTERVAL {
                         *reconnect_elapsed = Duration::ZERO;
                         if engine.reconnect().is_ok() {
-                            self.mode = OutputMode::Audio {
-                                device_name: engine.active_device_name().to_owned(),
-                                kit_name: engine.active_kit().display_name().to_owned(),
-                            };
+                            reconnected_info = Some((
+                                engine.active_device_name().to_owned(),
+                                engine.active_kit().id().to_owned(),
+                                engine.active_kit().display_name().to_owned(),
+                            ));
                         }
                     }
                 } else {
@@ -172,7 +174,20 @@ impl PlaybackController {
             }
         }
 
-        self.reconcile_pending()
+        let mut promoted = false;
+        if let Some((device_name, kit_id, kit_name)) = reconnected_info {
+            if let Some(pending) = self.pending.take() {
+                self.promote_pending(pending);
+                promoted = true;
+            }
+            self.kit_id = kit_id;
+            self.mode = OutputMode::Audio {
+                device_name,
+                kit_name,
+            };
+        }
+
+        self.reconcile_pending() || promoted
     }
 
     fn reconcile_pending(&mut self) -> bool {
@@ -482,21 +497,21 @@ impl PlaybackController {
     }
 
     pub fn set_master_gain(&mut self, gain: f32) {
-        self.mix.master = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.mix.master = MixVolumes::clamp_gain(gain);
         if let Driver::Audio { engine, .. } = &mut self.driver {
             engine.set_master_gain(self.mix.master);
         }
     }
 
     pub fn set_beat_gain(&mut self, gain: f32) {
-        self.mix.beat = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.mix.beat = MixVolumes::clamp_gain(gain);
         if let Driver::Audio { engine, .. } = &mut self.driver {
             engine.set_beat_gain(self.mix.beat);
         }
     }
 
     pub fn set_subdivision_gain(&mut self, gain: f32) {
-        self.mix.subdivision = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.mix.subdivision = MixVolumes::clamp_gain(gain);
         if let Driver::Audio { engine, .. } = &mut self.driver {
             engine.set_subdivision_gain(self.mix.subdivision);
         }
@@ -513,7 +528,12 @@ impl PlaybackController {
                 *reconnect_elapsed = Duration::ZERO;
                 engine.reconnect().map_err(|err| err.to_string())?;
                 let device = engine.active_device_name().to_owned();
+                let kit_id = engine.active_kit().id().to_owned();
                 let kit = engine.active_kit().display_name().to_owned();
+                if let Some(pending) = self.pending.take() {
+                    self.promote_pending(pending);
+                }
+                self.kit_id = kit_id;
                 self.mode = OutputMode::Audio {
                     device_name: device.clone(),
                     kit_name: kit,
@@ -751,5 +771,12 @@ mod tests {
         assert_eq!(ctrl.mix().master, MixVolumes::MAX_GAIN);
         assert_eq!(ctrl.mix().beat, MixVolumes::MIN_GAIN);
         assert!((ctrl.mix().subdivision - 0.65).abs() < 1e-6);
+
+        ctrl.set_master_gain(f32::NAN);
+        ctrl.set_beat_gain(f32::INFINITY);
+        ctrl.set_subdivision_gain(f32::NEG_INFINITY);
+        assert_eq!(ctrl.mix().master, 1.0);
+        assert_eq!(ctrl.mix().beat, 1.0);
+        assert_eq!(ctrl.mix().subdivision, 1.0);
     }
 }

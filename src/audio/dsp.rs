@@ -472,33 +472,14 @@ impl DspVoice {
             1.0
         };
 
-        let mut sig = if self.env1 > SILENCE_THRESHOLD {
-            let s = self.phase1.sin() * self.env1;
-            self.phase1 = wrap_phase(self.phase1 + self.inc1);
-            self.env1 *= self.decay1;
-            if self.env1 <= SILENCE_THRESHOLD {
-                self.env1 = 0.0;
-            }
-            s
-        } else {
-            0.0
-        };
-        if self.env2 > SILENCE_THRESHOLD {
-            sig += self.phase2.sin() * self.env2;
-            self.phase2 = wrap_phase(self.phase2 + self.inc2);
-            self.env2 *= self.decay2;
-            if self.env2 <= SILENCE_THRESHOLD {
-                self.env2 = 0.0;
-            }
-        }
-        if self.trans_env > SILENCE_THRESHOLD {
-            sig += self.trans_phase.sin() * self.trans_env;
-            self.trans_phase = wrap_phase(self.trans_phase + self.trans_inc);
-            self.trans_env *= self.trans_decay;
-            if self.trans_env <= SILENCE_THRESHOLD {
-                self.trans_env = 0.0;
-            }
-        }
+        let mut sig = step_partial(&mut self.phase1, self.inc1, &mut self.env1, self.decay1);
+        sig += step_partial(&mut self.phase2, self.inc2, &mut self.env2, self.decay2);
+        sig += step_partial(
+            &mut self.trans_phase,
+            self.trans_inc,
+            &mut self.trans_env,
+            self.trans_decay,
+        );
         if self.noise_env > SILENCE_THRESHOLD {
             let raw = next_white_noise(&mut self.rng_state);
             let noise = if self.noise_hp > 0.0 {
@@ -533,6 +514,20 @@ impl DspVoice {
     pub fn envelope_level(&self) -> f32 {
         (self.env1 + self.env2 + self.trans_env + self.noise_env) * self.gain
     }
+}
+
+#[inline]
+fn step_partial(phase: &mut f32, inc: f32, env: &mut f32, decay: f32) -> f32 {
+    if *env <= SILENCE_THRESHOLD {
+        return 0.0;
+    }
+    let sample = phase.sin() * *env;
+    *phase = wrap_phase(*phase + inc);
+    *env *= decay;
+    if *env <= SILENCE_THRESHOLD {
+        *env = 0.0;
+    }
+    sample
 }
 
 #[inline]

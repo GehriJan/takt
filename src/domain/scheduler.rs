@@ -589,5 +589,16 @@ mod tests {
         assert_eq!(bar100, [0, 12_000, 24_000]);
         let bar101_downbeat = pulses.iter().find(|ev| ev.bar_index == 101).unwrap();
         assert_eq!(bar101_downbeat.frame_offset, 36_000);
+
+        // Now slow down from 240 BPM to 60 BPM after 101 bars: without anchor rebasing,
+        // `anchor_sample` would drop deeply negative (~ -10M samples).
+        sched.set_tempo(Tempo::new(60.0).unwrap());
+        assert!(
+            sched.anchor_sample >= 0.0,
+            "expected anchor_sample to stay non-negative after slowdown rebase, got {}",
+            sched.anchor_sample
+        );
+        assert_eq!(sched.anchor_bar_index, 101);
+        assert_eq!(sched.snapshot().bar_index, 101);
     }
 }

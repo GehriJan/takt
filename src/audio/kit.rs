@@ -300,7 +300,11 @@ fn resolve_custom_kit_dir(kits_root: &Path, query: &str) -> Option<(String, Path
         if folder_name == query {
             return Some((folder_name.to_owned(), path));
         }
-        if ci_match.is_none() && folder_name.eq_ignore_ascii_case(query) {
+        if folder_name.eq_ignore_ascii_case(query)
+            && ci_match
+                .as_ref()
+                .is_none_or(|(best, _)| folder_name < best.as_str())
+        {
             ci_match = Some((folder_name.to_owned(), path));
         }
     }
@@ -502,10 +506,10 @@ fn decode_audio_file(path: &Path, slot: &'static str) -> Result<(Vec<f32>, u32),
         if channels == 1 {
             mono.extend(interleaved.iter().map(|&s| sanitize_sample(s)));
         } else {
-            let inv_ch = 1.0 / channels as f32;
+            let inv_ch = 1.0 / channels as f64;
             for frame in interleaved.chunks_exact(channels) {
-                let sum: f32 = frame.iter().map(|&s| sanitize_sample(s)).sum();
-                mono.push(sum * inv_ch);
+                let sum: f64 = frame.iter().map(|&s| f64::from(sanitize_sample(s))).sum();
+                mono.push(sanitize_sample((sum * inv_ch) as f32));
             }
         }
     }
@@ -560,7 +564,7 @@ pub fn resample_mono(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
         }
 
         let sample = if weight_sum.abs() > 1e-12 {
-            (acc / weight_sum) as f32
+            sanitize_sample((acc / weight_sum) as f32)
         } else {
             0.0
         };
@@ -1003,5 +1007,36 @@ subdivision = "sub.wav"
         );
 
         fs::remove_dir_all(&cfg).unwrap();
+    }
+
+    #[test]
+    fn sample_kit_data_resampled_updates_rate_and_sanitizes_overshoot() {
+        let data = SampleKitData {
+            id: "mem".to_owned(),
+            display_name: "In Memory".to_owned(),
+            sample_rate: 44_100,
+            strong: vec![0.5_f32; 441].into_boxed_slice(),
+            medium: vec![0.3_f32; 441].into_boxed_slice(),
+            soft: vec![0.2_f32; 441].into_boxed_slice(),
+            subdivision: Some(vec![0.1_f32; 220].into_boxed_slice()),
+        };
+        let up = data.resampled(48_000);
+        assert_eq!(up.sample_rate, 48_000);
+        assert_eq!(up.strong.len(), 480);
+        assert_eq!(up.medium.len(), 480);
+        assert_eq!(up.soft.len(), 480);
+        assert_eq!(up.subdivision.as_ref().unwrap().len(), 239);
+
+        // Lanczos-3 overshoot on huge finite values must never produce +/-Infinity.
+        let extreme = [
+            -f32::MAX,
+            f32::MAX,
+            -f32::MAX,
+            f32::MAX,
+            -f32::MAX,
+            f32::MAX,
+        ];
+        let resampled = resample_mono(&extreme, 44_100, 48_000);
+        assert!(resampled.iter().all(|s| s.is_finite()));
     }
 }
