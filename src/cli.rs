@@ -1,9 +1,12 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 use crate::audio::{BuiltinKit, MixVolumes};
-use crate::config::VisualizerStyle;
+use crate::config::{ViewMode, VisualizerStyle};
 use crate::domain::{
-    Accent, Bar, BeatUnit, DomainError, Grouping, Meter, Subdivision, Swing, Tempo,
+    Accent, Bar, BeatUnit, DomainError, Grouping, Meter, Preset, Subdivision, Swing, Tempo,
+    parse_accent_pattern,
 };
 
 /// Command-line options for `takt`.
@@ -81,6 +84,18 @@ pub struct Cli {
     #[arg(long, value_name = "STYLE", value_parser = parse_visualizer)]
     pub visualizer: Option<VisualizerStyle>,
 
+    /// Standalone YAML Setlist file to load from anywhere on disk.
+    #[arg(long, value_name = "PATH")]
+    pub setlist: Option<PathBuf>,
+
+    /// Named Preset to load from the active Setlist or ~/.config/takt/presets.yaml.
+    #[arg(long, value_name = "NAME")]
+    pub preset: Option<String>,
+
+    /// Open directly in distraction-free Live View (overrides default_view in config.toml).
+    #[arg(long, conflicts_with = "headless")]
+    pub live: bool,
+
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
     pub headless: bool,
@@ -91,15 +106,26 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Returns the requested [`Tempo`], falling back to the default (120.0 BPM).
+    /// Returns the requested [`Tempo`], falling back to `preset` and then `120.0` BPM.
     pub fn resolved_tempo(&self) -> Tempo {
-        self.tempo.unwrap_or_default()
+        self.resolved_tempo_with_preset(None)
     }
 
-    /// Returns the requested Sound Kit name, falling back to `config_default` and then `woodblock`.
-    pub fn resolved_kit_name<'a>(&'a self, config_default: Option<&'a str>) -> &'a str {
+    pub fn resolved_tempo_with_preset(&self, preset: Option<&Preset>) -> Tempo {
+        self.tempo
+            .or_else(|| preset.map(|p| p.tempo))
+            .unwrap_or_default()
+    }
+
+    /// Returns the requested Sound Kit name: CLI > Preset > `config_default` > `woodblock`.
+    pub fn resolved_kit_name<'a>(
+        &'a self,
+        preset: Option<&'a Preset>,
+        config_default: Option<&'a str>,
+    ) -> &'a str {
         self.kit
             .as_deref()
+            .or_else(|| preset.and_then(|p| p.kit.as_deref()))
             .or(config_default)
             .unwrap_or(BuiltinKit::Woodblock.id())
     }
@@ -114,19 +140,50 @@ impl Cli {
         self.visualizer.unwrap_or(config_default)
     }
 
+    /// Returns the startup [`ViewMode`], giving `--live` precedence over `config_default`.
+    pub fn resolved_view(&self, config_default: ViewMode) -> ViewMode {
+        if self.live {
+            ViewMode::Live
+        } else {
+            config_default
+        }
+    }
+
     /// Returns the resolved Master / Beat / Subdivision mix gains.
     pub fn resolved_mix(&self) -> MixVolumes {
+        self.resolved_mix_with_preset(None)
+    }
+
+    pub fn resolved_mix_with_preset(&self, preset: Option<&Preset>) -> MixVolumes {
+        let base = preset.map(|p| p.mix).unwrap_or_default();
         MixVolumes {
-            master: self.volume.unwrap_or(1.0),
-            beat: self.beat_volume.unwrap_or(1.0),
-            subdivision: self.subdivision_volume.unwrap_or(1.0),
+            master: self.volume.unwrap_or(base.master),
+            beat: self.beat_volume.unwrap_or(base.beat),
+            subdivision: self.subdivision_volume.unwrap_or(base.subdivision),
         }
         .clamped()
     }
 
-    /// Builds the [`Bar`] described by the rhythm options.
+    /// Builds the [`Bar`] described by the rhythm options (layering CLI flags over `preset`).
     pub fn resolved_bar(&self) -> Result<Bar, DomainError> {
-        let mut bar = Bar::new(self.meter.unwrap_or_default());
+        self.resolved_bar_with_preset(None)
+    }
+
+    pub fn resolved_bar_with_preset(&self, preset: Option<&Preset>) -> Result<Bar, DomainError> {
+        let mut bar = match (preset, self.meter) {
+            (Some(p), None) => p.bar,
+            (Some(p), Some(meter)) => {
+                if meter == p.bar.meter() {
+                    p.bar
+                } else {
+                    Bar::new(meter)
+                        .with_subdivision(p.bar.subdivision())
+                        .with_swing(p.bar.swing())
+                }
+            }
+            (None, Some(meter)) => Bar::new(meter),
+            (None, None) => Bar::four_four(),
+        };
         if let Some(beat_unit) = self.beat_unit {
             bar = bar.with_beat_unit(beat_unit);
         }
@@ -186,22 +243,9 @@ fn parse_volume(raw: &str) -> Result<f32, String> {
 pub struct AccentPattern(pub Vec<Accent>);
 
 fn parse_accents(raw: &str) -> Result<AccentPattern, String> {
-    if raw.is_empty() {
-        return Err("invalid accent pattern: expected at least one digit (0–3)".to_owned());
-    }
-    let accents = raw
-        .chars()
-        .map(|c| match c {
-            '3' => Ok(Accent::Strong),
-            '2' => Ok(Accent::Medium),
-            '1' => Ok(Accent::Soft),
-            '0' => Ok(Accent::Mute),
-            other => Err(format!(
-                "invalid accent '{other}' in '{raw}': use 3 (Strong), 2 (Medium), 1 (Soft), or 0 (Mute)"
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(AccentPattern(accents))
+    parse_accent_pattern(raw)
+        .map(AccentPattern)
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -214,13 +258,15 @@ mod tests {
         assert!(cli.headless);
         assert_eq!(cli.resolved_tempo().bpm(), 120.0);
         assert_eq!(cli.resolved_bar().unwrap(), Bar::four_four());
-        assert_eq!(cli.resolved_kit_name(None), "woodblock");
-        assert_eq!(cli.resolved_kit_name(Some("digital")), "digital");
+        assert_eq!(cli.resolved_kit_name(None, None), "woodblock");
+        assert_eq!(cli.resolved_kit_name(None, Some("digital")), "digital");
         assert_eq!(
             cli.resolved_device(Some("USB Audio")).as_deref(),
             Some("USB Audio")
         );
         assert_eq!(cli.resolved_mix(), MixVolumes::default());
+        assert_eq!(cli.resolved_view(ViewMode::Rehearsal), ViewMode::Rehearsal);
+        assert_eq!(cli.resolved_view(ViewMode::Live), ViewMode::Live);
     }
 
     #[test]
@@ -299,7 +345,7 @@ mod tests {
             "50%",
         ])
         .unwrap();
-        assert_eq!(cli.resolved_kit_name(Some("digital")), "percussion");
+        assert_eq!(cli.resolved_kit_name(None, Some("digital")), "percussion");
         assert_eq!(
             cli.resolved_device(Some("Other")).as_deref(),
             Some("Built-in")
@@ -352,9 +398,48 @@ mod tests {
         );
 
         let bad = Cli::try_parse_from(["takt", "120", "4/4", "--accents", "31x1"]).unwrap_err();
-        assert!(bad.to_string().contains("invalid accent 'x'"));
+        assert!(bad.to_string().contains("invalid accent pattern"));
 
         let bad_meter = Cli::try_parse_from(["takt", "120", "4/3"]).unwrap_err();
         assert!(bad_meter.to_string().contains("invalid meter"));
+    }
+
+    #[test]
+    fn cli_parses_setlist_preset_and_live_flags_with_override_precedence() {
+        let cli = Cli::try_parse_from([
+            "takt",
+            "--setlist",
+            "/tmp/friday.yaml",
+            "--preset",
+            "Opener",
+            "--live",
+            "150",
+        ])
+        .unwrap();
+        assert_eq!(cli.setlist, Some(PathBuf::from("/tmp/friday.yaml")));
+        assert_eq!(cli.preset.as_deref(), Some("Opener"));
+        assert!(cli.live);
+        assert_eq!(cli.resolved_view(ViewMode::Rehearsal), ViewMode::Live);
+
+        let mut base = Preset::new(
+            "Opener",
+            Tempo::new(120.0).unwrap(),
+            Bar::new("7/8".parse().unwrap()),
+        );
+        base.kit = Some("percussion".to_owned());
+        assert_eq!(cli.resolved_tempo_with_preset(Some(&base)).bpm(), 150.0);
+        assert_eq!(
+            cli.resolved_bar_with_preset(Some(&base))
+                .unwrap()
+                .meter()
+                .to_string(),
+            "7/8"
+        );
+        assert_eq!(
+            cli.resolved_kit_name(Some(&base), Some("digital")),
+            "percussion"
+        );
+
+        assert!(Cli::try_parse_from(["takt", "--headless", "--live"]).is_err());
     }
 }

@@ -1,31 +1,41 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::config::builtin_themes;
+use crate::config::{
+    SetlistFileInfo, ViewMode, builtin_themes, load_setlist, presets_file, save_global_presets,
+    save_setlist,
+};
 use crate::domain::{
-    Bar, BeatUnit, Grouping, Meter, PlaybackSnapshot, Subdivision, Swing, TapTempo, Tempo,
+    Bar, BeatUnit, Grouping, Meter, PlaybackSnapshot, Preset, Setlist, Subdivision, Swing,
+    TapTempo, Tempo,
 };
 use crate::tui::backend::PlaybackController;
 use crate::tui::keymap::{Action, Keymap};
 use crate::tui::theme::Theme;
 
-/// Numbered panes in **Rehearsal View** (`3` is reserved for Setlist & Presets).
+/// Numbered panes in **Rehearsal View**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     /// `[1]` Visual Metronome (largest prominent pane).
     Metronome,
     /// `[2]` Live Rhythm & Accents editor.
     Rhythm,
+    /// `[3]` Setlist & Presets browser/editor.
+    Setlist,
     /// `[4]` Sound Kit & Mix panel.
     Sound,
 }
 
 impl Pane {
+    pub const ALL: [Self; 4] = [Self::Metronome, Self::Rhythm, Self::Setlist, Self::Sound];
+
     pub const fn number(self) -> u8 {
         match self {
             Self::Metronome => 1,
             Self::Rhythm => 2,
+            Self::Setlist => 3,
             Self::Sound => 4,
         }
     }
@@ -34,6 +44,7 @@ impl Pane {
         match self {
             Self::Metronome => "Metronome",
             Self::Rhythm => "Rhythm & Accents",
+            Self::Setlist => "Setlist & Presets",
             Self::Sound => "Sound Kit & Mix",
         }
     }
@@ -41,7 +52,8 @@ impl Pane {
     pub const fn next(self) -> Self {
         match self {
             Self::Metronome => Self::Rhythm,
-            Self::Rhythm => Self::Sound,
+            Self::Rhythm => Self::Setlist,
+            Self::Setlist => Self::Sound,
             Self::Sound => Self::Metronome,
         }
     }
@@ -50,7 +62,8 @@ impl Pane {
         match self {
             Self::Metronome => Self::Sound,
             Self::Rhythm => Self::Metronome,
-            Self::Sound => Self::Rhythm,
+            Self::Setlist => Self::Rhythm,
+            Self::Sound => Self::Setlist,
         }
     }
 }
@@ -117,12 +130,35 @@ impl SoundField {
     }
 }
 
+/// Backing source for the currently loaded list in Pane `[3] Setlist & Presets`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetlistSource {
+    /// Global Presets (`~/.config/takt/presets.yaml`).
+    GlobalPresets { path: Option<PathBuf> },
+    /// Standalone external YAML Setlist file anywhere on disk.
+    ExternalFile { path: PathBuf },
+}
+
+impl SetlistSource {
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::GlobalPresets { path } => path.as_ref(),
+            Self::ExternalFile { path } => Some(path),
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::ExternalFile { .. })
+    }
+}
+
 /// Kind of inline text/numeric input modal currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
     Tempo,
     Meter,
     Grouping,
+    PresetName,
 }
 
 /// Active inline text/numeric input modal state.
@@ -139,6 +175,50 @@ impl TextInputModal {
             kind,
             buffer: String::new(),
             error: None,
+        }
+    }
+}
+
+/// Live Color Theme picker overlay state (`T` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePickerState {
+    pub selected: usize,
+    pub previous: usize,
+}
+
+/// Startup configuration passed into the TUI from `config.toml`, YAML Setlists, and CLI flags.
+#[derive(Debug, Clone)]
+pub struct TuiOptions {
+    pub themes: Vec<Theme>,
+    pub active_theme_index: usize,
+    pub keymap: Keymap,
+    pub show_pendulum: bool,
+    pub view_mode: ViewMode,
+    pub global_presets: Vec<Preset>,
+    pub discovered_setlists: Vec<SetlistFileInfo>,
+    pub active_setlist: Setlist,
+    pub active_setlist_source: SetlistSource,
+    pub active_preset_index: Option<usize>,
+    pub config_dir: Option<PathBuf>,
+    pub initial_notice: Option<String>,
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        let themes: Vec<Theme> = builtin_themes().iter().map(Theme::from_palette).collect();
+        Self {
+            themes,
+            active_theme_index: 0,
+            keymap: Keymap::default(),
+            show_pendulum: true,
+            view_mode: ViewMode::Rehearsal,
+            global_presets: Vec::new(),
+            discovered_setlists: Vec::new(),
+            active_setlist: Setlist::new("Global Presets", Vec::new()),
+            active_setlist_source: SetlistSource::GlobalPresets { path: None },
+            active_preset_index: None,
+            config_dir: None,
+            initial_notice: None,
         }
     }
 }
@@ -160,36 +240,6 @@ const COMMON_METERS: [(u8, u8); 14] = [
     (15, 16),
 ];
 
-/// Live Color Theme picker overlay state (`T` by default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemePickerState {
-    pub selected: usize,
-    pub previous: usize,
-}
-
-/// Startup configuration passed into the TUI from `config.toml` and CLI flags.
-#[derive(Debug, Clone)]
-pub struct TuiOptions {
-    pub themes: Vec<Theme>,
-    pub active_theme_index: usize,
-    pub keymap: Keymap,
-    pub show_pendulum: bool,
-    pub initial_notice: Option<String>,
-}
-
-impl Default for TuiOptions {
-    fn default() -> Self {
-        let themes: Vec<Theme> = builtin_themes().iter().map(Theme::from_palette).collect();
-        Self {
-            themes,
-            active_theme_index: 0,
-            keymap: Keymap::default(),
-            show_pendulum: true,
-            initial_notice: None,
-        }
-    }
-}
-
 /// Pure TUI application state and input handler.
 ///
 /// Decoupled from TTY I/O and wall-clock calls so every interaction can be tested
@@ -201,10 +251,20 @@ pub struct App {
     keymap: Keymap,
     tap_tempo: TapTempo,
     elapsed: Duration,
+    view_mode: ViewMode,
     focused_pane: Pane,
     rhythm_field: RhythmField,
     accent_cursor: u8,
     sound_field: SoundField,
+    global_presets: Vec<Preset>,
+    discovered_setlists: Vec<SetlistFileInfo>,
+    active_setlist: Setlist,
+    active_setlist_source: SetlistSource,
+    active_preset_index: Option<usize>,
+    pending_preset_index: Option<usize>,
+    setlist_cursor: usize,
+    setlist_dirty: bool,
+    config_dir: Option<PathBuf>,
     show_pendulum: bool,
     show_help: bool,
     theme_picker: Option<ThemePickerState>,
@@ -231,6 +291,10 @@ impl App {
         let active_theme_index = options
             .active_theme_index
             .min(options.themes.len().saturating_sub(1));
+        let setlist_cursor = options
+            .active_preset_index
+            .unwrap_or(0)
+            .min(options.active_setlist.len().saturating_sub(1));
 
         Self {
             controller,
@@ -239,10 +303,20 @@ impl App {
             keymap: options.keymap,
             tap_tempo: TapTempo::new(),
             elapsed: Duration::ZERO,
+            view_mode: options.view_mode,
             focused_pane: Pane::Metronome,
             rhythm_field: RhythmField::Meter,
             accent_cursor: 0,
             sound_field: SoundField::SoundKit,
+            global_presets: options.global_presets,
+            discovered_setlists: options.discovered_setlists,
+            active_setlist: options.active_setlist,
+            active_setlist_source: options.active_setlist_source,
+            active_preset_index: options.active_preset_index,
+            pending_preset_index: None,
+            setlist_cursor,
+            setlist_dirty: false,
+            config_dir: options.config_dir,
             show_pendulum: options.show_pendulum,
             show_help: false,
             theme_picker: None,
@@ -255,7 +329,15 @@ impl App {
     /// Advances the internal session clock and playback controller by `dt`.
     pub fn tick(&mut self, dt: Duration) {
         self.elapsed = self.elapsed.saturating_add(dt);
-        self.controller.tick(dt);
+        let promoted = self.controller.tick(dt);
+        if promoted {
+            if let Some(idx) = self.pending_preset_index.take() {
+                self.active_preset_index = Some(idx);
+            }
+            if let Some(err) = self.controller.take_promotion_error() {
+                self.status_notice = Some(format!("Kit error: {err}"));
+            }
+        }
         self.clamp_accent_cursor();
     }
 
@@ -288,11 +370,16 @@ impl App {
             return;
         }
 
-        // First handle global keymap actions that work consistently from every pane.
+        // First handle global keymap actions that work consistently across views and panes.
         if let Some(action) = self.keymap.resolve(key) {
             match action {
                 Action::TogglePlay => {
                     self.controller.toggle_play();
+                    if !self.controller.is_playing()
+                        && let Some(idx) = self.pending_preset_index.take()
+                    {
+                        self.active_preset_index = Some(idx);
+                    }
                     return;
                 }
                 Action::TempoUpCoarse => {
@@ -330,6 +417,10 @@ impl App {
                     self.show_pendulum = !self.show_pendulum;
                     return;
                 }
+                Action::ToggleView => {
+                    self.view_mode = self.view_mode.toggle();
+                    return;
+                }
                 Action::OpenThemePicker => {
                     self.theme_picker = Some(ThemePickerState {
                         selected: self.active_theme_index,
@@ -337,40 +428,76 @@ impl App {
                     });
                     return;
                 }
+                Action::NextPreset => {
+                    self.step_preset(1);
+                    return;
+                }
+                Action::PrevPreset => {
+                    self.step_preset(-1);
+                    return;
+                }
+                Action::SaveSetlist => {
+                    self.save_active_setlist();
+                    return;
+                }
                 Action::FocusMetronome => {
-                    self.focused_pane = Pane::Metronome;
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = Pane::Metronome;
+                    }
                     return;
                 }
                 Action::FocusRhythm => {
-                    self.focused_pane = Pane::Rhythm;
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = Pane::Rhythm;
+                    }
+                    return;
+                }
+                Action::FocusSetlist => {
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = Pane::Setlist;
+                    }
                     return;
                 }
                 Action::FocusSound => {
-                    self.focused_pane = Pane::Sound;
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = Pane::Sound;
+                    }
                     return;
                 }
                 Action::NextPane => {
-                    self.focused_pane = self.focused_pane.next();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = self.focused_pane.next();
+                    }
                     return;
                 }
                 Action::PrevPane => {
-                    self.focused_pane = self.focused_pane.prev();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.focused_pane = self.focused_pane.prev();
+                    }
                     return;
                 }
                 Action::PaneLeft => {
-                    self.move_pane_left();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.move_pane_left();
+                    }
                     return;
                 }
                 Action::PaneRight => {
-                    self.move_pane_right();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.move_pane_right();
+                    }
                     return;
                 }
                 Action::PaneUp => {
-                    self.move_pane_up();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.move_pane_up();
+                    }
                     return;
                 }
                 Action::PaneDown => {
-                    self.move_pane_down();
+                    if self.view_mode == ViewMode::Rehearsal {
+                        self.move_pane_down();
+                    }
                     return;
                 }
                 Action::ToggleHelp => {
@@ -381,11 +508,11 @@ impl App {
                     self.should_quit = true;
                     return;
                 }
-                // In secondary panes (2/4), bare j/k/↑/↓ navigate rows even if the user
-                // remapped TempoUp/TempoDown to other keys; any other key bound to
-                // TempoUp/TempoDown still adjusts Tempo globally.
+                // In Rehearsal secondary panes (2/3/4), bare j/k/↑/↓ navigate rows even if the
+                // user remapped TempoUp/TempoDown; in Live View and Pane 1 they adjust Tempo ±1.
                 Action::TempoUp => {
-                    if self.focused_pane != Pane::Metronome
+                    if self.view_mode == ViewMode::Rehearsal
+                        && self.focused_pane != Pane::Metronome
                         && matches!(key.code, KeyCode::Char('k') | KeyCode::Up)
                     {
                         self.move_pane_row_prev();
@@ -395,7 +522,8 @@ impl App {
                     return;
                 }
                 Action::TempoDown => {
-                    if self.focused_pane != Pane::Metronome
+                    if self.view_mode == ViewMode::Rehearsal
+                        && self.focused_pane != Pane::Metronome
                         && matches!(key.code, KeyCode::Char('j') | KeyCode::Down)
                     {
                         self.move_pane_row_next();
@@ -407,13 +535,23 @@ impl App {
             }
         }
 
-        // Pane-local Vim/arrow navigation & editing controls.
+        // In Live View, no editing panes are focused.
+        if self.view_mode == ViewMode::Live {
+            return;
+        }
+
+        // Pane-local Vim/arrow navigation & editing controls in Rehearsal View.
         match self.focused_pane {
             Pane::Metronome => self.handle_metronome_local_key(key),
             Pane::Rhythm => match key.code {
                 KeyCode::Char('k') | KeyCode::Up => self.move_pane_row_prev(),
                 KeyCode::Char('j') | KeyCode::Down => self.move_pane_row_next(),
                 _ => self.handle_rhythm_local_key(key),
+            },
+            Pane::Setlist => match key.code {
+                KeyCode::Char('k') | KeyCode::Up => self.move_pane_row_prev(),
+                KeyCode::Char('j') | KeyCode::Down => self.move_pane_row_next(),
+                _ => self.handle_setlist_local_key(key),
             },
             Pane::Sound => match key.code {
                 KeyCode::Char('k') | KeyCode::Up => self.move_pane_row_prev(),
@@ -426,6 +564,12 @@ impl App {
     fn move_pane_row_prev(&mut self) {
         match self.focused_pane {
             Pane::Rhythm => self.rhythm_field = self.rhythm_field.prev(),
+            Pane::Setlist => {
+                if !self.active_setlist.is_empty() {
+                    let len = self.active_setlist.len();
+                    self.setlist_cursor = (self.setlist_cursor + len - 1) % len;
+                }
+            }
             Pane::Sound => self.sound_field = self.sound_field.prev(),
             Pane::Metronome => {}
         }
@@ -434,40 +578,257 @@ impl App {
     fn move_pane_row_next(&mut self) {
         match self.focused_pane {
             Pane::Rhythm => self.rhythm_field = self.rhythm_field.next(),
+            Pane::Setlist => {
+                if !self.active_setlist.is_empty() {
+                    self.setlist_cursor = (self.setlist_cursor + 1) % self.active_setlist.len();
+                }
+            }
             Pane::Sound => self.sound_field = self.sound_field.next(),
             Pane::Metronome => {}
         }
     }
 
     fn move_pane_left(&mut self) {
-        self.focused_pane = match self.focused_pane {
-            Pane::Metronome => Pane::Metronome,
-            Pane::Rhythm | Pane::Sound => Pane::Metronome,
-        };
+        self.focused_pane = Pane::Metronome;
     }
 
     fn move_pane_right(&mut self) {
-        self.focused_pane = match self.focused_pane {
-            Pane::Metronome => Pane::Rhythm,
-            Pane::Rhythm | Pane::Sound => self.focused_pane,
-        };
-    }
-
-    fn move_pane_up(&mut self) {
-        if self.focused_pane == Pane::Sound {
+        if self.focused_pane == Pane::Metronome {
             self.focused_pane = Pane::Rhythm;
         }
     }
 
+    fn move_pane_up(&mut self) {
+        self.focused_pane = match self.focused_pane {
+            Pane::Sound => Pane::Setlist,
+            Pane::Setlist => Pane::Rhythm,
+            other => other,
+        };
+    }
+
     fn move_pane_down(&mut self) {
-        if self.focused_pane == Pane::Rhythm {
-            self.focused_pane = Pane::Sound;
-        }
+        self.focused_pane = match self.focused_pane {
+            Pane::Rhythm => Pane::Setlist,
+            Pane::Setlist => Pane::Sound,
+            other => other,
+        };
     }
 
     fn handle_metronome_local_key(&mut self, key: KeyEvent) {
         if matches!(key.code, KeyCode::Char('l') | KeyCode::Right) {
             self.move_pane_right();
+        }
+    }
+
+    fn handle_setlist_local_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => {
+                if !self.active_setlist.is_empty() {
+                    let idx = self.setlist_cursor.min(self.active_setlist.len() - 1);
+                    self.apply_preset_at(idx);
+                }
+            }
+            KeyCode::Char('<') => self.reorder_selected_preset(-1),
+            KeyCode::Char('>') => self.reorder_selected_preset(1),
+            KeyCode::Char('a') => {
+                self.text_input = Some(TextInputModal::new(InputKind::PresetName));
+            }
+            KeyCode::Char('u') => self.update_selected_preset_from_current(),
+            KeyCode::Char('s') => self.save_active_setlist(),
+            KeyCode::Char('h') | KeyCode::Left => self.cycle_setlist_source(-1),
+            KeyCode::Char('l') | KeyCode::Right => self.cycle_setlist_source(1),
+            _ => {}
+        }
+    }
+
+    fn step_preset(&mut self, delta: isize) {
+        let len = self.active_setlist.len();
+        if len == 0 {
+            self.status_notice = Some("No Presets in active Setlist".to_owned());
+            return;
+        }
+
+        let reference = self.pending_preset_index.or(self.active_preset_index);
+        let next_idx = match reference {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(cur) => {
+                let target = cur as isize + delta;
+                if target < 0 {
+                    self.status_notice = Some("Already at first Preset".to_owned());
+                    return;
+                }
+                if target >= len as isize {
+                    self.status_notice = Some("Already at last Preset".to_owned());
+                    return;
+                }
+                target as usize
+            }
+        };
+
+        self.setlist_cursor = next_idx;
+        self.apply_preset_at(next_idx);
+    }
+
+    fn apply_preset_at(&mut self, index: usize) {
+        let Some(preset) = self.active_setlist.get(index).cloned() else {
+            return;
+        };
+        match self.controller.apply_preset(&preset) {
+            Ok(()) => {
+                if self.controller.is_playing() {
+                    self.pending_preset_index = Some(index);
+                    self.status_notice = Some(format!("Next Bar: {}", preset.name));
+                } else {
+                    self.active_preset_index = Some(index);
+                    self.pending_preset_index = None;
+                    self.status_notice = Some(format!("Preset: {}", preset.name));
+                }
+                self.clamp_accent_cursor();
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Preset error: {err}"));
+            }
+        }
+    }
+
+    fn reorder_selected_preset(&mut self, delta: isize) {
+        if self.active_setlist.len() < 2 {
+            return;
+        }
+        let old = self.setlist_cursor.min(self.active_setlist.len() - 1);
+        let moved = if delta < 0 {
+            self.active_setlist.move_up(old)
+        } else {
+            self.active_setlist.move_down(old)
+        };
+        if let Some(new_idx) = moved {
+            self.setlist_cursor = new_idx;
+            remap_index_after_swap(&mut self.active_preset_index, old, new_idx);
+            remap_index_after_swap(&mut self.pending_preset_index, old, new_idx);
+            self.setlist_dirty = true;
+            self.status_notice = Some("Reordered in memory (press s to save)".to_owned());
+        }
+    }
+
+    fn add_current_as_preset(&mut self, name: String) {
+        let preset = self.controller.snapshot_as_preset(name.clone());
+        self.active_setlist.presets.push(preset);
+        let new_idx = self.active_setlist.len() - 1;
+        self.setlist_cursor = new_idx;
+        self.active_preset_index = Some(new_idx);
+        self.setlist_dirty = true;
+        self.status_notice = Some(format!("Added Preset '{name}' in memory (press s to save)"));
+    }
+
+    fn update_selected_preset_from_current(&mut self) {
+        if self.active_setlist.is_empty() {
+            self.status_notice = Some("No Preset selected (press a to add)".to_owned());
+            return;
+        }
+        let idx = self.setlist_cursor.min(self.active_setlist.len() - 1);
+        let name = self.active_setlist.presets[idx].name.clone();
+        self.active_setlist.presets[idx] = self.controller.snapshot_as_preset(name.clone());
+        self.setlist_dirty = true;
+        self.status_notice = Some(format!(
+            "Updated Preset '{name}' in memory (press s to save)"
+        ));
+    }
+
+    /// Writes the active Setlist or global Presets to disk ONLY on explicit user Save.
+    fn save_active_setlist(&mut self) {
+        match &self.active_setlist_source {
+            SetlistSource::ExternalFile { path } => {
+                match save_setlist(path, &self.active_setlist) {
+                    Ok(()) => {
+                        self.setlist_dirty = false;
+                        self.status_notice = Some(format!("Saved Setlist: {}", path.display()));
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(format!("Save failed: {err}"));
+                    }
+                }
+            }
+            SetlistSource::GlobalPresets { path } => {
+                let target = path
+                    .clone()
+                    .or_else(|| self.config_dir.as_deref().map(presets_file));
+                let Some(dest) = target else {
+                    self.status_notice =
+                        Some("Cannot save: no config directory resolved".to_owned());
+                    return;
+                };
+                match save_global_presets(&dest, &self.active_setlist.presets) {
+                    Ok(()) => {
+                        self.global_presets = self.active_setlist.presets.clone();
+                        self.active_setlist_source = SetlistSource::GlobalPresets {
+                            path: Some(dest.clone()),
+                        };
+                        self.setlist_dirty = false;
+                        self.status_notice = Some(format!("Saved Presets: {}", dest.display()));
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(format!("Save failed: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Switches between Global Presets and discovered external YAML Setlists.
+    fn cycle_setlist_source(&mut self, delta: isize) {
+        if self.discovered_setlists.is_empty() {
+            return;
+        }
+        if self.setlist_dirty {
+            self.status_notice =
+                Some("Unsaved Setlist changes: press s to save before switching".to_owned());
+            return;
+        }
+
+        // Slot 0 = Global Presets; slots 1..=N = discovered external Setlist files.
+        let total = 1 + self.discovered_setlists.len();
+        let current_slot = match &self.active_setlist_source {
+            SetlistSource::GlobalPresets { .. } => 0,
+            SetlistSource::ExternalFile { path } => self
+                .discovered_setlists
+                .iter()
+                .position(|info| &info.path == path)
+                .map(|i| i + 1)
+                .unwrap_or(0),
+        };
+        let next_slot = (current_slot as isize + delta).rem_euclid(total as isize) as usize;
+
+        if next_slot == 0 {
+            self.active_setlist = Setlist::new("Global Presets", self.global_presets.clone());
+            self.active_setlist_source = SetlistSource::GlobalPresets {
+                path: self.config_dir.as_deref().map(presets_file),
+            };
+            self.active_preset_index = None;
+            self.pending_preset_index = None;
+            self.setlist_cursor = 0;
+            self.status_notice = Some("Switched to Global Presets".to_owned());
+        } else {
+            let info = self.discovered_setlists[next_slot - 1].clone();
+            match load_setlist(&info.path, &self.global_presets) {
+                Ok(loaded) => {
+                    let name = loaded.name.clone();
+                    self.active_setlist = loaded;
+                    self.active_setlist_source = SetlistSource::ExternalFile { path: info.path };
+                    self.active_preset_index = None;
+                    self.pending_preset_index = None;
+                    self.setlist_cursor = 0;
+                    self.status_notice = Some(format!("Loaded Setlist: {name}"));
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Setlist load failed: {err}"));
+                }
+            }
         }
     }
 
@@ -520,6 +881,7 @@ impl App {
                         .with_subdivision(current.subdivision())
                         .with_swing(current.swing());
                     self.controller.change_bar(next_bar);
+                    self.pending_preset_index = None;
                     self.clamp_accent_cursor();
                 }
             }
@@ -536,6 +898,7 @@ impl App {
                 let next_idx = (idx + delta).rem_euclid(candidates.len() as isize) as usize;
                 if let Ok(next_bar) = current.with_grouping(candidates[next_idx]) {
                     self.controller.change_bar(next_bar);
+                    self.pending_preset_index = None;
                 }
             }
             RhythmField::BeatUnit => {
@@ -547,6 +910,7 @@ impl App {
                 let next_idx = (idx + delta).rem_euclid(BeatUnit::ALL.len() as isize) as usize;
                 let next_bar = current.with_beat_unit(BeatUnit::ALL[next_idx]);
                 self.controller.change_bar(next_bar);
+                self.pending_preset_index = None;
             }
             RhythmField::Subdivision => {
                 let cur = i16::from(current.subdivision().count());
@@ -556,6 +920,7 @@ impl App {
                 {
                     let next_bar = current.with_subdivision(sub);
                     self.controller.change_bar(next_bar);
+                    self.pending_preset_index = None;
                 }
             }
             RhythmField::Swing => {
@@ -568,6 +933,7 @@ impl App {
                 {
                     let next_bar = current.with_swing(swing);
                     self.controller.change_bar(next_bar);
+                    self.pending_preset_index = None;
                 }
             }
             RhythmField::Accents => {
@@ -688,6 +1054,7 @@ impl App {
                                 .with_subdivision(cur.subdivision())
                                 .with_swing(cur.swing());
                             self.controller.change_bar(next_bar);
+                            self.pending_preset_index = None;
                             self.clamp_accent_cursor();
                             self.text_input = None;
                         }
@@ -703,6 +1070,7 @@ impl App {
                             match cur.with_grouping(grouping) {
                                 Ok(next_bar) => {
                                     self.controller.change_bar(next_bar);
+                                    self.pending_preset_index = None;
                                     self.text_input = None;
                                 }
                                 Err(err) => {
@@ -718,6 +1086,10 @@ impl App {
                             }
                         }
                     },
+                    InputKind::PresetName => {
+                        self.add_current_as_preset(raw);
+                        self.text_input = None;
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -744,6 +1116,7 @@ impl App {
                     InputKind::Grouping => {
                         input.buffer.len() < 32 && (c.is_ascii_digit() || c == '+')
                     }
+                    InputKind::PresetName => input.buffer.len() < 48 && !c.is_control(),
                 };
                 if accepted {
                     input.buffer.push(c);
@@ -826,6 +1199,10 @@ impl App {
         &self.keymap
     }
 
+    pub const fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
     pub const fn focused_pane(&self) -> Pane {
         self.focused_pane
     }
@@ -840,6 +1217,34 @@ impl App {
 
     pub const fn sound_field(&self) -> SoundField {
         self.sound_field
+    }
+
+    pub fn active_setlist(&self) -> &Setlist {
+        &self.active_setlist
+    }
+
+    pub fn active_setlist_source(&self) -> &SetlistSource {
+        &self.active_setlist_source
+    }
+
+    pub fn discovered_setlists(&self) -> &[SetlistFileInfo] {
+        &self.discovered_setlists
+    }
+
+    pub const fn active_preset_index(&self) -> Option<usize> {
+        self.active_preset_index
+    }
+
+    pub const fn pending_preset_index(&self) -> Option<usize> {
+        self.pending_preset_index
+    }
+
+    pub const fn setlist_cursor(&self) -> usize {
+        self.setlist_cursor
+    }
+
+    pub const fn is_setlist_dirty(&self) -> bool {
+        self.setlist_dirty
     }
 
     pub fn show_pendulum(&self) -> bool {
@@ -864,6 +1269,16 @@ impl App {
 
     pub const fn should_quit(&self) -> bool {
         self.should_quit
+    }
+}
+
+fn remap_index_after_swap(slot: &mut Option<usize>, a: usize, b: usize) {
+    if let Some(idx) = *slot {
+        if idx == a {
+            *slot = Some(b);
+        } else if idx == b {
+            *slot = Some(a);
+        }
     }
 }
 
@@ -902,6 +1317,38 @@ mod tests {
     fn visual_app() -> App {
         let controller = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
         App::new(controller, None)
+    }
+
+    fn sample_setlist_app(path: PathBuf) -> App {
+        let setlist = Setlist::new(
+            "Friday Gig",
+            vec![
+                Preset::new("Opener", Tempo::new(120.0).unwrap(), Bar::four_four()),
+                Preset::new(
+                    "Balkan 7/8",
+                    Tempo::new(144.0).unwrap(),
+                    Bar::new("7/8".parse().unwrap())
+                        .with_grouping("2+2+3".parse().unwrap())
+                        .unwrap(),
+                ),
+                Preset::new(
+                    "Ballad",
+                    Tempo::new(72.0).unwrap(),
+                    Bar::new("3/4".parse().unwrap()),
+                ),
+            ],
+        );
+        let controller =
+            PlaybackController::visual_only(setlist.presets[0].tempo, setlist.presets[0].bar, None);
+        App::with_options(
+            controller,
+            TuiOptions {
+                active_setlist: setlist,
+                active_setlist_source: SetlistSource::ExternalFile { path },
+                active_preset_index: Some(0),
+                ..TuiOptions::default()
+            },
+        )
     }
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -964,7 +1411,13 @@ mod tests {
         assert_eq!(app.focused_pane(), Pane::Rhythm);
 
         app.handle_key(ctrl('j'));
+        assert_eq!(app.focused_pane(), Pane::Setlist);
+
+        app.handle_key(ctrl('j'));
         assert_eq!(app.focused_pane(), Pane::Sound);
+
+        app.handle_key(ctrl('k'));
+        assert_eq!(app.focused_pane(), Pane::Setlist);
 
         app.handle_key(ctrl('k'));
         assert_eq!(app.focused_pane(), Pane::Rhythm);
@@ -974,14 +1427,15 @@ mod tests {
 
         app.handle_key(press(KeyCode::Tab));
         assert_eq!(app.focused_pane(), Pane::Rhythm);
-
+        app.handle_key(press(KeyCode::Tab));
+        assert_eq!(app.focused_pane(), Pane::Setlist);
         app.handle_key(press(KeyCode::Tab));
         assert_eq!(app.focused_pane(), Pane::Sound);
 
-        app.handle_key(press(KeyCode::Char('4')));
-        assert_eq!(app.focused_pane(), Pane::Sound);
+        app.handle_key(press(KeyCode::Char('3')));
+        assert_eq!(app.focused_pane(), Pane::Setlist);
 
-        // Global transport keys remain active even while Sound pane is focused.
+        // Global transport keys remain active even while Setlist pane is focused.
         app.handle_key(press(KeyCode::Char(' ')));
         assert!(app.controller().is_playing());
         app.handle_key(press(KeyCode::Char('m')));
@@ -989,11 +1443,93 @@ mod tests {
     }
 
     #[test]
+    fn setlist_stepping_queues_next_bar_while_playing_and_never_auto_saves() {
+        let tmp = std::env::temp_dir().join("takt-test-explicit-save-only.yaml");
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut app = sample_setlist_app(tmp.clone());
+        assert_eq!(app.active_preset_index(), Some(0));
+        assert!(!app.is_setlist_dirty());
+
+        // Start playing at 120 BPM (4/4 = 2000 ms Bar) and press `n` for Balkan 7/8.
+        app.handle_key(press(KeyCode::Char(' ')));
+        app.tick(Duration::from_millis(500));
+        app.handle_key(press(KeyCode::Char('n')));
+
+        assert!(app.controller().is_change_pending());
+        assert_eq!(app.active_preset_index(), Some(0));
+        assert_eq!(app.pending_preset_index(), Some(1));
+        assert_eq!(app.controller().bar().meter().to_string(), "4/4");
+
+        // Crossing Bar 1 promotes Balkan 7/8.
+        app.tick(Duration::from_millis(1_600));
+        assert!(!app.controller().is_change_pending());
+        assert_eq!(app.active_preset_index(), Some(1));
+        assert_eq!(app.pending_preset_index(), None);
+        assert_eq!(app.controller().bar().meter().to_string(), "7/8");
+        assert_eq!(app.controller().tempo().bpm(), 144.0);
+
+        // Reorder and add a Preset in Pane 3 -> marks dirty, does NOT write to disk yet!
+        app.handle_key(press(KeyCode::Char('3')));
+        app.handle_key(press(KeyCode::Char('<')));
+        assert!(app.is_setlist_dirty());
+        assert!(!tmp.exists());
+
+        app.handle_key(press(KeyCode::Char('a')));
+        for c in "Encore".chars() {
+            app.handle_key(press(KeyCode::Char(c)));
+        }
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.active_setlist().len(), 4);
+        assert!(app.is_setlist_dirty());
+        assert!(!tmp.exists());
+
+        // Explicit Save (`s`) writes the external YAML file and clears dirty.
+        app.handle_key(press(KeyCode::Char('s')));
+        assert!(!app.is_setlist_dirty());
+        assert!(tmp.exists());
+        let saved = std::fs::read_to_string(&tmp).unwrap();
+        assert!(saved.contains("Encore"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn live_view_toggles_without_interrupting_playback_and_keeps_transport_and_setlist_keys() {
+        let mut app = sample_setlist_app(PathBuf::from("/tmp/unused-live-test.yaml"));
+        assert_eq!(app.view_mode(), ViewMode::Rehearsal);
+
+        app.handle_key(press(KeyCode::Char(' ')));
+        app.tick(Duration::from_millis(400));
+        let phase_before = app.snapshot().bar_phase;
+
+        // Toggle into Live View: playback and exact phase continue uninterrupted.
+        app.handle_key(press(KeyCode::Char('v')));
+        assert_eq!(app.view_mode(), ViewMode::Live);
+        assert!(app.controller().is_playing());
+        assert!((app.snapshot().bar_phase - phase_before).abs() < 1e-9);
+
+        // Tempo j/k, Shift, mute, and n/p all work identically in Live View.
+        app.handle_key(press(KeyCode::Char('k')));
+        assert_eq!(app.controller().tempo().bpm(), 121.0);
+        app.handle_key(press(KeyCode::Char('K')));
+        assert_eq!(app.controller().tempo().bpm(), 126.0);
+        app.handle_key(press(KeyCode::Char('m')));
+        assert!(app.controller().is_muted());
+        app.handle_key(press(KeyCode::Char('n')));
+        assert_eq!(app.pending_preset_index(), Some(1));
+
+        // Toggle back to Rehearsal View seamlessly.
+        app.handle_key(press(KeyCode::Char('v')));
+        assert_eq!(app.view_mode(), ViewMode::Rehearsal);
+        assert!(app.controller().is_playing());
+    }
+
+    #[test]
     fn rhythm_pane_edits_meter_grouping_beat_unit_subdivision_swing_and_accents() {
         let mut app = visual_app();
         app.handle_key(press(KeyCode::Char('2')));
 
-        // Enter custom Meter "7/8" inline.
         app.handle_key(press(KeyCode::Enter));
         for c in "7/8".chars() {
             app.handle_key(press(KeyCode::Char(c)));
@@ -1001,36 +1537,30 @@ mod tests {
         app.handle_key(press(KeyCode::Enter));
         assert_eq!(app.controller().bar().meter().to_string(), "7/8");
 
-        // Move to Grouping and cycle to 2+2+3.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::Grouping);
         app.handle_key(press(KeyCode::Char('l')));
         assert_eq!(app.controller().bar().grouping().to_string(), "2+2+3");
 
-        // Move to BeatUnit and step.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::BeatUnit);
         let before_unit = app.controller().bar().beat_unit();
         app.handle_key(press(KeyCode::Char('h')));
         assert_ne!(app.controller().bar().beat_unit(), before_unit);
 
-        // Move to Subdivision and increment to 2.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::Subdivision);
         app.handle_key(press(KeyCode::Char('l')));
         assert_eq!(app.controller().bar().subdivision().count(), 2);
 
-        // Move to Swing and step +5%.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::Swing);
         app.handle_key(press(KeyCode::Char('L')));
         assert_eq!(app.controller().bar().swing().to_string(), "55%");
 
-        // Start playback: structural edit queues pending next-Bar; Accent toggle is immediate!
         app.handle_key(press(KeyCode::Char(' ')));
         app.tick(Duration::from_millis(100));
 
-        // Move to Accents, move cursor to pulse 2, cycle Strong/Medium/Soft/Mute immediately.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::Accents);
         app.handle_key(press(KeyCode::Char('l')));
@@ -1043,7 +1573,6 @@ mod tests {
             before_accent.cycle_next()
         );
 
-        // Move back up to Subdivision while playing -> queued as pending next Bar!
         app.handle_key(press(KeyCode::Char('k')));
         app.handle_key(press(KeyCode::Char('k')));
         assert_eq!(app.rhythm_field(), RhythmField::Subdivision);
@@ -1059,29 +1588,24 @@ mod tests {
         app.handle_key(press(KeyCode::Char('4')));
         assert_eq!(app.sound_field(), SoundField::SoundKit);
 
-        // Cycle Sound Kit.
         app.handle_key(press(KeyCode::Char('l')));
         assert_eq!(app.controller().active_kit_id(), "mechanical");
 
-        // Adjust Master volume down 5%.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.sound_field(), SoundField::MasterVolume);
         app.handle_key(press(KeyCode::Char('h')));
         assert!((app.controller().mix().master - 0.95).abs() < 1e-5);
 
-        // Adjust Beat volume up 10% (coarse).
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.sound_field(), SoundField::BeatVolume);
         app.handle_key(press(KeyCode::Char('L')));
         assert!((app.controller().mix().beat - 1.10).abs() < 1e-5);
 
-        // Adjust Subdivision volume down 5%.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.sound_field(), SoundField::SubdivisionVolume);
         app.handle_key(press(KeyCode::Char('h')));
         assert!((app.controller().mix().subdivision - 0.95).abs() < 1e-5);
 
-        // Audio Device row reconnect reports visual-only status cleanly.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.sound_field(), SoundField::AudioDevice);
         app.handle_key(press(KeyCode::Enter));
@@ -1110,7 +1634,6 @@ mod tests {
         app.handle_key(press(KeyCode::Char('b')));
         assert!(app.text_input().is_some());
 
-        // Enter out-of-range value "999" -> stays open with error.
         for c in "999".chars() {
             app.handle_key(press(KeyCode::Char(c)));
         }
@@ -1118,7 +1641,6 @@ mod tests {
         assert!(app.text_input().unwrap().error.is_some());
         assert_eq!(app.controller().tempo().bpm(), 120.0);
 
-        // Clear via Backspace and enter "134.5" (extra decimal digit ignored).
         for _ in 0..3 {
             app.handle_key(press(KeyCode::Backspace));
         }
@@ -1130,7 +1652,6 @@ mod tests {
         assert!(app.text_input().is_none());
         assert_eq!(app.controller().tempo().bpm(), 134.5);
 
-        // Esc cancels without altering tempo.
         app.handle_key(press(KeyCode::Char('b')));
         app.handle_key(press(KeyCode::Char('8')));
         app.handle_key(press(KeyCode::Char('0')));
@@ -1158,7 +1679,6 @@ mod tests {
         let mut app = visual_app();
         assert_eq!(app.theme().name, "default");
 
-        // Open picker, preview gruvbox-dark, then cancel with Esc -> reverts to default.
         app.handle_key(press(KeyCode::Char('T')));
         assert!(app.theme_picker().is_some());
         app.handle_key(press(KeyCode::Char('j')));
@@ -1167,7 +1687,6 @@ mod tests {
         assert!(app.theme_picker().is_none());
         assert_eq!(app.theme().name, "default");
 
-        // Open again, move to tokyonight, confirm with Enter -> stays applied.
         app.handle_key(press(KeyCode::Char('T')));
         app.handle_key(press(KeyCode::Char('j')));
         app.handle_key(press(KeyCode::Char('j')));
@@ -1199,13 +1718,11 @@ mod tests {
         assert_eq!(app.focused_pane(), Pane::Rhythm);
         assert_eq!(app.rhythm_field(), RhythmField::Meter);
 
-        // j/k still navigate rows in Pane 2 even though TempoUp/Down were remapped to w/s.
         app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.rhythm_field(), RhythmField::Grouping);
         app.handle_key(press(KeyCode::Char('k')));
         assert_eq!(app.rhythm_field(), RhythmField::Meter);
 
-        // Remapped w/s adjust Tempo even while Pane 2 is focused.
         app.handle_key(press(KeyCode::Char('w')));
         assert_eq!(app.controller().tempo().bpm(), 121.0);
         app.handle_key(press(KeyCode::Char('s')));

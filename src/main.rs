@@ -8,9 +8,12 @@ use clap::Parser;
 
 use takt::audio::{AudioEngine, AudioStatus, EngineConfig, list_kits, list_output_devices};
 use takt::cli::Cli;
-use takt::config::{AppConfig, config_dir, load_config};
-use takt::domain::Bar;
-use takt::tui::app::TuiOptions;
+use takt::config::{
+    AppConfig, SetlistFileInfo, config_dir, discover_setlists, find_global_preset, load_config,
+    load_global_presets, load_setlist, presets_file,
+};
+use takt::domain::{Bar, Preset, Setlist};
+use takt::tui::app::{SetlistSource, TuiOptions};
 use takt::tui::backend::PlaybackController;
 use takt::tui::keymap::Keymap;
 use takt::tui::run_tui;
@@ -49,14 +52,76 @@ fn main() -> ExitCode {
 struct SessionSetup {
     app_config: AppConfig,
     engine_config: EngineConfig,
+    global_presets: Vec<Preset>,
+    discovered_setlists: Vec<SetlistFileInfo>,
+    active_setlist: Setlist,
+    active_setlist_source: SetlistSource,
+    active_preset_index: Option<usize>,
     swing_notice: Option<String>,
 }
 
 fn resolve_session(cli: &Cli) -> Result<SessionSetup, String> {
     let cfg_dir = config_dir();
     let app_config = load_config(cfg_dir.as_deref()).map_err(|e| e.to_string())?;
-    let tempo = cli.resolved_tempo();
-    let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
+    let global_presets = load_global_presets(cfg_dir.as_deref()).map_err(|e| e.to_string())?;
+    let mut discovered_setlists = discover_setlists(&app_config.setlist_dirs);
+
+    let (active_setlist, active_setlist_source, initial_preset, active_preset_index) =
+        if let Some(setlist_path) = &cli.setlist {
+            let loaded = load_setlist(setlist_path, &global_presets).map_err(|e| e.to_string())?;
+            if !discovered_setlists
+                .iter()
+                .any(|info| &info.path == setlist_path)
+            {
+                discovered_setlists.insert(
+                    0,
+                    SetlistFileInfo {
+                        path: setlist_path.clone(),
+                        display_name: loaded.name.clone(),
+                    },
+                );
+            }
+            let (preset, idx) = if let Some(preset_name) = cli.preset.as_deref() {
+                if let Some(i) = loaded.index_of(preset_name) {
+                    (Some(loaded.presets[i].clone()), Some(i))
+                } else {
+                    let global = find_global_preset(&global_presets, preset_name)
+                        .map_err(|e| e.to_string())?;
+                    (Some(global), None)
+                }
+            } else if !loaded.is_empty() {
+                (Some(loaded.presets[0].clone()), Some(0))
+            } else {
+                (None, None)
+            };
+            (
+                loaded,
+                SetlistSource::ExternalFile {
+                    path: setlist_path.clone(),
+                },
+                preset,
+                idx,
+            )
+        } else {
+            let setlist = Setlist::new("Global Presets", global_presets.clone());
+            let source = SetlistSource::GlobalPresets {
+                path: cfg_dir.as_deref().map(presets_file),
+            };
+            let (preset, idx) = if let Some(preset_name) = cli.preset.as_deref() {
+                let found =
+                    find_global_preset(&global_presets, preset_name).map_err(|e| e.to_string())?;
+                let idx = setlist.index_of(preset_name);
+                (Some(found), idx)
+            } else {
+                (None, None)
+            };
+            (setlist, source, preset, idx)
+        };
+
+    let tempo = cli.resolved_tempo_with_preset(initial_preset.as_ref());
+    let bar = cli
+        .resolved_bar_with_preset(initial_preset.as_ref())
+        .map_err(|e| e.to_string())?;
     let swing_notice = if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
         Some(format!(
             "Swing {} ignored (needs even subdivision 2, 4, 6, or 8)",
@@ -68,15 +133,22 @@ fn resolve_session(cli: &Cli) -> Result<SessionSetup, String> {
 
     let engine_config = EngineConfig {
         device_name: cli.resolved_device(app_config.device.as_deref()),
-        kit_name: cli.resolved_kit_name(app_config.kit.as_deref()).to_owned(),
+        kit_name: cli
+            .resolved_kit_name(initial_preset.as_ref(), app_config.kit.as_deref())
+            .to_owned(),
         config_dir: cfg_dir,
         tempo,
         bar,
-        mix: cli.resolved_mix(),
+        mix: cli.resolved_mix_with_preset(initial_preset.as_ref()),
     };
     Ok(SessionSetup {
         app_config,
         engine_config,
+        global_presets,
+        discovered_setlists,
+        active_setlist,
+        active_setlist_source,
+        active_preset_index,
         swing_notice,
     })
 }
@@ -105,6 +177,13 @@ fn run_interactive(cli: Cli) -> Result<(), String> {
         show_pendulum: cli
             .resolved_visualizer(setup.app_config.visualizer)
             .shows_pendulum(),
+        view_mode: cli.resolved_view(setup.app_config.default_view),
+        global_presets: setup.global_presets,
+        discovered_setlists: setup.discovered_setlists,
+        active_setlist: setup.active_setlist,
+        active_setlist_source: setup.active_setlist_source,
+        active_preset_index: setup.active_preset_index,
+        config_dir: setup.engine_config.config_dir.clone(),
         initial_notice: setup.swing_notice,
     };
 

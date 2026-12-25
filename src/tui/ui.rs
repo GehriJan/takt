@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
+use crate::config::ViewMode;
 use crate::domain::{Bar, PlaybackSnapshot};
 use crate::tui::app::{App, InputKind, Pane, RhythmField, SoundField};
 use crate::tui::backend::OutputMode;
@@ -18,7 +19,7 @@ use crate::tui::widgets::{
 pub const MIN_TERMINAL_WIDTH: u16 = 40;
 pub const MIN_TERMINAL_HEIGHT: u16 = 12;
 
-/// Renders the entire `takt` Rehearsal View frame.
+/// Renders the active `takt` view (**Rehearsal View** or **Live View**).
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let theme = app.theme();
@@ -46,36 +47,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     let main_area = outer[0];
     let footer_area = outer[1];
 
-    // Wide multi-pane Rehearsal View workbench: [1] Metronome (largest) on left,
-    // [2] Rhythm & Accents (top-right) and [4] Sound Kit & Mix (bottom-right).
-    if main_area.width >= 78 && main_area.height >= 17 {
-        let side_w = (main_area.width * 38 / 100).clamp(32, 46);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(44), Constraint::Length(side_w)])
-            .split(main_area);
-
-        let right_panes = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
-            .split(cols[1]);
-
-        render_metronome_pane(frame, cols[0], app, &snapshot);
-        render_rhythm_pane(frame, right_panes[0], app);
-        render_sound_pane(frame, right_panes[1], app);
-    } else {
-        // Responsive narrow/short layout: compact pane selector strip + focused pane.
-        let stacked = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(6)])
-            .split(main_area);
-
-        render_pane_strip(frame, stacked[0], app);
-        match app.focused_pane() {
-            Pane::Metronome => render_metronome_pane(frame, stacked[1], app, &snapshot),
-            Pane::Rhythm => render_rhythm_pane(frame, stacked[1], app),
-            Pane::Sound => render_sound_pane(frame, stacked[1], app),
-        }
+    match app.view_mode() {
+        ViewMode::Rehearsal => render_rehearsal_view(frame, main_area, app, &snapshot),
+        ViewMode::Live => render_live_view(frame, main_area, app, &snapshot),
     }
 
     render_footer(frame, footer_area, app);
@@ -89,6 +63,243 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.show_help() {
         render_help_modal(frame, area, app);
     }
+}
+
+fn render_rehearsal_view(frame: &mut Frame, area: Rect, app: &App, snapshot: &PlaybackSnapshot) {
+    // Wide multi-pane Rehearsal View workbench: [1] Metronome (largest) on left,
+    // [2] Rhythm & Accents, [3] Setlist & Presets, and [4] Sound Kit & Mix on right.
+    if area.width >= 78 && area.height >= 20 {
+        let side_w = (area.width * 38 / 100).clamp(32, 48);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(44), Constraint::Length(side_w)])
+            .split(area);
+
+        let right_panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(36),
+                Constraint::Percentage(34),
+                Constraint::Percentage(30),
+            ])
+            .split(cols[1]);
+
+        render_metronome_pane(frame, cols[0], app, snapshot);
+        render_rhythm_pane(frame, right_panes[0], app);
+        render_setlist_pane(frame, right_panes[1], app);
+        render_sound_pane(frame, right_panes[2], app);
+    } else {
+        // Responsive narrow/short layout: compact pane selector strip + focused pane.
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(6)])
+            .split(area);
+
+        render_pane_strip(frame, stacked[0], app);
+        match app.focused_pane() {
+            Pane::Metronome => render_metronome_pane(frame, stacked[1], app, snapshot),
+            Pane::Rhythm => render_rhythm_pane(frame, stacked[1], app),
+            Pane::Setlist => render_setlist_pane(frame, stacked[1], app),
+            Pane::Sound => render_sound_pane(frame, stacked[1], app),
+        }
+    }
+}
+
+fn render_live_view(frame: &mut Frame, area: Rect, app: &App, snapshot: &PlaybackSnapshot) {
+    let theme = app.theme();
+    let ctrl = app.controller();
+
+    let strip_height: u16 = if area.height >= 18 {
+        4
+    } else if area.height >= 13 {
+        3
+    } else {
+        2
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(strip_height)])
+        .split(area);
+
+    let pending_suffix = pending_banner_text(ctrl);
+    let mut title_spans = vec![Span::styled(
+        " LIVE VIEW ",
+        Style::default()
+            .fg(theme.border_focused)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(extra) = pending_suffix {
+        title_spans.push(Span::styled(
+            format!("{extra} "),
+            Style::default()
+                .fg(theme.pending)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let hero_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border_focused))
+        .title(Line::from(title_spans));
+    let hero_inner = hero_block.inner(chunks[0]);
+    frame.render_widget(hero_block, chunks[0]);
+    render_metronome_body(frame, hero_inner, app, snapshot);
+
+    render_live_setlist_strip(frame, chunks[1], app);
+}
+
+fn render_live_setlist_strip(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let setlist = app.active_setlist();
+    let active_idx = app.active_preset_index();
+    let pending_idx = app.pending_preset_index();
+
+    let mut title = format!(" Setlist: {} ", setlist.name);
+    if app.is_setlist_dirty() {
+        title.push_str("* ");
+    }
+
+    let lines = build_live_strip_lines(app, area.width, area.height);
+    if area.height >= 3 {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if pending_idx.is_some() {
+                theme.pending
+            } else {
+                theme.border
+            }))
+            .title(Span::styled(
+                title,
+                Style::default().fg(if active_idx.is_some() {
+                    theme.text
+                } else {
+                    theme.text_muted
+                }),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(Paragraph::new(lines), inner);
+    } else {
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+fn build_live_strip_lines(app: &App, width: u16, height: u16) -> Vec<Line<'static>> {
+    let theme = app.theme();
+    let setlist = app.active_setlist();
+    let active_idx = app.active_preset_index();
+    let pending_idx = app.pending_preset_index();
+
+    if setlist.is_empty() {
+        return vec![Line::from(Span::styled(
+            " No Setlist loaded — press v for Rehearsal View or pass --setlist <file.yaml>",
+            Style::default().fg(theme.text_muted),
+        ))];
+    }
+
+    let total = setlist.len();
+    let mut now_spans = vec![Span::raw(" ")];
+    if let Some(idx) = active_idx
+        && let Some(p) = setlist.get(idx)
+    {
+        now_spans.push(Span::styled(
+            format!("NOW [{}/{}] ", idx + 1, total),
+            Style::default()
+                .fg(theme.active_beat)
+                .add_modifier(Modifier::BOLD),
+        ));
+        now_spans.push(Span::styled(
+            p.name.clone(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
+        if width >= 54 {
+            now_spans.push(Span::styled(
+                format!(" ({} BPM · {})", p.tempo, p.bar.meter()),
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+    } else {
+        now_spans.push(Span::styled(
+            format!(
+                "Setlist: {} ({total} Presets) · press n to start",
+                setlist.name
+            ),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+
+    if let Some(p_idx) = pending_idx
+        && let Some(next_p) = setlist.get(p_idx)
+    {
+        now_spans.push(Span::styled(
+            format!("  ⇒ NEXT BAR: {}", next_p.name),
+            Style::default()
+                .fg(theme.pending)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let mut lines = vec![Line::from(now_spans)];
+
+    // Second line: upcoming Presets preview when height allows.
+    let inner_rows = if height >= 3 { height - 2 } else { height };
+    if inner_rows >= 2 {
+        let start_next = pending_idx.or(active_idx).map(|i| i + 1).unwrap_or(0);
+        let mut next_spans = vec![Span::styled(
+            " NEXT: ",
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if start_next >= total {
+            next_spans.push(Span::styled(
+                "End of Setlist",
+                Style::default().fg(theme.text_muted),
+            ));
+        } else {
+            let preview_count = if width >= 88 {
+                3
+            } else if width >= 56 {
+                2
+            } else {
+                1
+            };
+            for (offset, p) in setlist.presets[start_next..]
+                .iter()
+                .take(preview_count)
+                .enumerate()
+            {
+                if offset > 0 {
+                    next_spans.push(Span::styled("  ·  ", Style::default().fg(theme.border)));
+                }
+                let num = start_next + offset + 1;
+                next_spans.push(Span::styled(
+                    format!("{num}. {}", p.name),
+                    Style::default().fg(if offset == 0 {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    }),
+                ));
+                if width >= 52 {
+                    next_spans.push(Span::styled(
+                        format!(" ({} · {})", p.tempo, p.bar.meter()),
+                        Style::default().fg(theme.text_muted),
+                    ));
+                }
+            }
+        }
+        lines.push(Line::from(next_spans));
+    }
+    lines
+}
+
+fn pending_banner_text(ctrl: &crate::tui::backend::PlaybackController) -> Option<String> {
+    if let Some(name) = ctrl.pending_preset_name() {
+        return Some(format!("· NEXT BAR: {name}"));
+    }
+    ctrl.pending_bar()
+        .map(|pending| format!("· NEXT BAR: {}", describe_bar_short(pending)))
 }
 
 fn pane_block(pane: Pane, focused: bool, suffix: Option<&str>, theme: &Theme) -> Block<'static> {
@@ -128,18 +339,29 @@ fn pane_block(pane: Pane, focused: bool, suffix: Option<&str>, theme: &Theme) ->
 fn render_pane_strip(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let focused = app.focused_pane();
+    let compact = area.width < 56;
     let mut spans = Vec::new();
-    for (i, pane) in [Pane::Metronome, Pane::Rhythm, Pane::Sound]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, pane) in Pane::ALL.into_iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled("  ", Style::default().fg(theme.border)));
+            spans.push(Span::styled(
+                if compact { " " } else { "  " },
+                Style::default().fg(theme.border),
+            ));
         }
-        let label = match pane {
-            Pane::Metronome => "[1] Metronome",
-            Pane::Rhythm => "[2] Rhythm",
-            Pane::Sound => "[4] Sound",
+        let label = if compact {
+            match pane {
+                Pane::Metronome => "[1]Met",
+                Pane::Rhythm => "[2]Rhy",
+                Pane::Setlist => "[3]Set",
+                Pane::Sound => "[4]Snd",
+            }
+        } else {
+            match pane {
+                Pane::Metronome => "[1] Metronome",
+                Pane::Rhythm => "[2] Rhythm",
+                Pane::Setlist => "[3] Setlist",
+                Pane::Sound => "[4] Sound",
+            }
         };
         let style = if pane == focused {
             Style::default()
@@ -152,7 +374,7 @@ fn render_pane_strip(frame: &mut Frame, area: Rect, app: &App) {
     }
     if app.controller().is_change_pending() {
         spans.push(Span::styled(
-            "  [NEXT BAR]",
+            " [NEXT]",
             Style::default()
                 .fg(theme.pending)
                 .add_modifier(Modifier::BOLD),
@@ -164,15 +386,18 @@ fn render_pane_strip(frame: &mut Frame, area: Rect, app: &App) {
 fn render_metronome_pane(frame: &mut Frame, area: Rect, app: &App, snapshot: &PlaybackSnapshot) {
     let theme = app.theme();
     let ctrl = app.controller();
-    let bar = ctrl.bar();
     let focused = app.focused_pane() == Pane::Metronome;
-    let pending_suffix = ctrl
-        .pending_bar()
-        .map(|pending| format!("· NEXT BAR: {} ", describe_bar_short(pending)));
+    let pending_suffix = pending_banner_text(ctrl);
 
     let block = pane_block(Pane::Metronome, focused, pending_suffix.as_deref(), theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_metronome_body(frame, inner, app, snapshot);
+}
+
+fn render_metronome_body(frame: &mut Frame, inner: Rect, app: &App, snapshot: &PlaybackSnapshot) {
+    let theme = app.theme();
+    let bar = app.controller().bar();
 
     if inner.width < 12 || inner.height < 4 {
         return;
@@ -397,6 +622,161 @@ fn render_rhythm_pane(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_setlist_pane(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let focused = app.focused_pane() == Pane::Setlist;
+    let setlist = app.active_setlist();
+
+    let suffix = if app.is_setlist_dirty() {
+        Some("· *UNSAVED")
+    } else if app.pending_preset_index().is_some() {
+        Some("· NEXT BAR")
+    } else {
+        None
+    };
+
+    let block = pane_block(Pane::Setlist, focused, suffix, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height < 3 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Header row showing active Setlist name (and switch arrows if discovered setlists exist).
+    let has_other_sources = !app.discovered_setlists().is_empty();
+    let mut hdr_spans = vec![Span::raw(" ")];
+    if has_other_sources && focused {
+        hdr_spans.push(Span::styled(
+            "◀ ",
+            Style::default().fg(theme.border_focused),
+        ));
+    }
+    hdr_spans.push(Span::styled(
+        setlist.name.clone(),
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
+    if app.is_setlist_dirty() {
+        hdr_spans.push(Span::styled(
+            " *",
+            Style::default()
+                .fg(theme.status_warn)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if has_other_sources && focused {
+        hdr_spans.push(Span::styled(
+            " ▶",
+            Style::default().fg(theme.border_focused),
+        ));
+    }
+    lines.push(Line::from(hdr_spans));
+
+    let show_tip = inner.height >= 4;
+    let list_budget = usize::from(inner.height.saturating_sub(if show_tip { 2 } else { 1 })).max(1);
+
+    if setlist.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (empty — press a to add current)",
+            Style::default().fg(theme.text_muted),
+        )));
+    } else {
+        let cursor = app.setlist_cursor().min(setlist.len() - 1);
+        let scroll_start = if cursor >= list_budget {
+            cursor + 1 - list_budget
+        } else {
+            0
+        };
+        let end = (scroll_start + list_budget).min(setlist.len());
+
+        for (idx, preset) in setlist
+            .presets
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(scroll_start)
+        {
+            let is_cursor = focused && idx == cursor;
+            let is_active = app.active_preset_index() == Some(idx);
+            let is_pending = app.pending_preset_index() == Some(idx);
+
+            let prefix = if is_pending {
+                "⇒"
+            } else if is_active {
+                "▶"
+            } else if is_cursor {
+                "▸"
+            } else {
+                " "
+            };
+
+            let name_color = if is_pending {
+                theme.pending
+            } else if is_cursor {
+                theme.border_focused
+            } else if is_active {
+                theme.active_beat
+            } else {
+                theme.text
+            };
+            let name_style = Style::default().fg(name_color).add_modifier(
+                if is_cursor || is_active || is_pending {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                },
+            );
+
+            let meta = format!(" {} {}", preset.tempo, preset.bar.meter());
+            let max_name = usize::from(inner.width)
+                .saturating_sub(meta.len() + 6)
+                .max(6);
+            let display_name = truncate_label(&preset.name, max_name);
+
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {prefix} {}. ", idx + 1), name_style),
+                Span::styled(display_name, name_style),
+                Span::styled(meta, Style::default().fg(theme.text_muted)),
+            ]));
+        }
+    }
+
+    if show_tip {
+        let tip = if app.is_setlist_dirty() {
+            "  s Save · Enter load · </> move · a add"
+        } else if has_other_sources {
+            "  Enter load · </> move · a add · h/l list"
+        } else {
+            "  Enter load · </> move · a add · u upd"
+        };
+        lines.push(Line::from(Span::styled(
+            tip,
+            Style::default().fg(if app.is_setlist_dirty() {
+                theme.status_warn
+            } else {
+                theme.text_muted
+            }),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
@@ -891,43 +1271,70 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let km = app.keymap();
-    let hints = if area.width >= 82 {
+    let hints = if app.view_mode() == ViewMode::Live {
+        if area.width >= 72 {
+            format!(
+                "{} Play  {}/{} BPM  {}/{} Preset  {} BPM  {} Tap  {} Mute  {} Arc  {} Rehearsal  {} Help  {} Quit",
+                km.primary_key(Action::TogglePlay),
+                km.primary_key(Action::TempoDown),
+                km.primary_key(Action::TempoUp),
+                km.primary_key(Action::NextPreset),
+                km.primary_key(Action::PrevPreset),
+                km.primary_key(Action::EnterTempo),
+                km.primary_key(Action::TapTempo),
+                km.primary_key(Action::ToggleMute),
+                km.primary_key(Action::TogglePendulum),
+                km.primary_key(Action::ToggleView),
+                km.primary_key(Action::ToggleHelp),
+                km.primary_key(Action::Quit),
+            )
+        } else {
+            format!(
+                "{} Play  {}/{} Preset  {} Rehearsal  {} Help  {}",
+                km.primary_key(Action::TogglePlay),
+                km.primary_key(Action::NextPreset),
+                km.primary_key(Action::PrevPreset),
+                km.primary_key(Action::ToggleView),
+                km.primary_key(Action::ToggleHelp),
+                km.primary_key(Action::Quit),
+            )
+        }
+    } else if area.width >= 86 {
         format!(
-            "{} Play  {}/{}/{}/{} Panes  {} BPM  {} Tap  {} Mute  {} Arc  {} Theme  {} Help  {} Quit",
+            "{} Play  {}/{}/{}/{} Panes  {}/{} Preset  {} Live  {} BPM  {} Tap  {} Mute  {} Theme  {} Help  {} Quit",
             km.primary_key(Action::TogglePlay),
             km.primary_key(Action::FocusMetronome),
             km.primary_key(Action::FocusRhythm),
+            km.primary_key(Action::FocusSetlist),
             km.primary_key(Action::FocusSound),
-            km.primary_key(Action::NextPane),
+            km.primary_key(Action::NextPreset),
+            km.primary_key(Action::PrevPreset),
+            km.primary_key(Action::ToggleView),
             km.primary_key(Action::EnterTempo),
             km.primary_key(Action::TapTempo),
             km.primary_key(Action::ToggleMute),
-            km.primary_key(Action::TogglePendulum),
             km.primary_key(Action::OpenThemePicker),
             km.primary_key(Action::ToggleHelp),
             km.primary_key(Action::Quit),
         )
-    } else if area.width >= 54 {
+    } else if area.width >= 56 {
         format!(
-            "{} Play  {}/{}/{} Panes  {} BPM  {} Tap  {} Theme  {} Help  {} Quit",
+            "{} Play  {}-{}-{} Panes  {}/{} Preset  {} Live  {} Help  {} Quit",
             km.primary_key(Action::TogglePlay),
             km.primary_key(Action::FocusMetronome),
-            km.primary_key(Action::FocusRhythm),
+            km.primary_key(Action::FocusSetlist),
             km.primary_key(Action::FocusSound),
-            km.primary_key(Action::EnterTempo),
-            km.primary_key(Action::TapTempo),
-            km.primary_key(Action::OpenThemePicker),
+            km.primary_key(Action::NextPreset),
+            km.primary_key(Action::PrevPreset),
+            km.primary_key(Action::ToggleView),
             km.primary_key(Action::ToggleHelp),
             km.primary_key(Action::Quit),
         )
     } else {
         format!(
-            "{} Play  {}/{}/{} Panes  {} Tap  {} Help  {}",
+            "{} Play  1-4 Panes  {} Live  {} Help  {}",
             km.primary_key(Action::TogglePlay),
-            km.primary_key(Action::FocusMetronome),
-            km.primary_key(Action::FocusRhythm),
-            km.primary_key(Action::FocusSound),
-            km.primary_key(Action::TapTempo),
+            km.primary_key(Action::ToggleView),
             km.primary_key(Action::ToggleHelp),
             km.primary_key(Action::Quit),
         )
@@ -967,6 +1374,10 @@ fn render_text_input_modal(frame: &mut Frame, area: Rect, app: &App) {
                 ctrl.edited_bar().grouping(),
                 ctrl.edited_bar().pulse_count()
             ),
+        ),
+        InputKind::PresetName => (
+            " New Preset Name (kept in memory until Save) ",
+            "Type Preset name".to_owned(),
         ),
     };
 
@@ -1098,9 +1509,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
 
     let play = km.primary_key(Action::TogglePlay);
     let panes = format!(
-        "{}/{}/{}",
+        "{}/{}/{}/{}",
         km.primary_key(Action::FocusMetronome),
         km.primary_key(Action::FocusRhythm),
+        km.primary_key(Action::FocusSetlist),
         km.primary_key(Action::FocusSound),
     );
     let cycle_panes = format!(
@@ -1131,21 +1543,28 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
     let tap = km.primary_key(Action::TapTempo);
     let mute = km.primary_key(Action::ToggleMute);
     let pendulum = km.primary_key(Action::TogglePendulum);
+    let view_key = km.primary_key(Action::ToggleView);
     let theme_key = km.primary_key(Action::OpenThemePicker);
+    let step_presets = format!(
+        "{}/{}",
+        km.primary_key(Action::NextPreset),
+        km.primary_key(Action::PrevPreset),
+    );
+    let save_key = km.primary_key(Action::SaveSetlist);
     let help = km.primary_key(Action::ToggleHelp);
     let quit = km.keys_label(Action::Quit, 2);
 
     let lines: Vec<Line<'static>> = if compact {
         let rows: Vec<(String, String)> = vec![
             (play, "Play / Stop".to_owned()),
-            (panes, format!("Panes ({cycle_panes})")),
+            (panes, format!("Panes ({cycle_panes}) · {view_key} Live")),
             (
                 format!(
                     "{}/{}",
                     km.primary_key(Action::TempoUp),
                     km.primary_key(Action::TempoDown)
                 ),
-                "BPM/Nav · h/l Edit · Enter".to_owned(),
+                format!("BPM ±1 · {step_presets} Preset · {save_key} Save"),
             ),
             (
                 format!("{coarse} {fine}"),
@@ -1174,19 +1593,22 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         let rows: Vec<(String, String)> = vec![
             (play, "Play / Stop".to_owned()),
-            (panes, "Focus Metronome / Rhythm / Sound pane".to_owned()),
+            (
+                panes,
+                "Focus Metronome / Rhythm / Setlist / Sound".to_owned(),
+            ),
             (cycle_panes, format!("Cycle panes (move: {dir_panes})")),
             (
+                format!("{step_presets}  {save_key}"),
+                "Next/Prev Preset (next Bar) · Explicit Save".to_owned(),
+            ),
+            (
                 format!("{tempo_up}  {tempo_down}"),
-                "Tempo ±1 BPM (Pane 1) · j/k select row (2/4)".to_owned(),
+                "Tempo ±1 BPM (Pane 1/Live) · j/k row (2–4)".to_owned(),
             ),
             (
-                "h/←  l/→".to_owned(),
-                "Adjust field / select Accent pulse (2/4)".to_owned(),
-            ),
-            (
-                "Enter / a / r".to_owned(),
-                "Edit Meter/Grouping · cycle/reset Accents".to_owned(),
+                "h/l  Enter".to_owned(),
+                "Adjust / edit / load · </> move · a add".to_owned(),
             ),
             (
                 format!("{coarse}  {fine}"),
@@ -1201,8 +1623,8 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
                 "Mute audio / Reconnect audio device (Pane 4)".to_owned(),
             ),
             (
-                format!("{pendulum} / {theme_key}"),
-                "Toggle Pendulum arc / Open Color Theme picker".to_owned(),
+                format!("{view_key} / {pendulum} / {theme_key}"),
+                "Live View / Pendulum arc / Color Theme".to_owned(),
             ),
             (format!("{help} / {quit}"), "Help / Quit".to_owned()),
         ];
@@ -1285,11 +1707,63 @@ mod tests {
         let screen = render_to_string(&app, 110, 30);
         assert!(screen.contains("[1] Metronome"));
         assert!(screen.contains("[2] Rhythm & Accents"));
+        assert!(screen.contains("[3] Setlist & Presets"));
         assert!(screen.contains("[4] Sound Kit & Mix"));
         assert!(screen.contains("NEXT BAR"));
         assert!(screen.contains("PLAYING"));
         assert!(screen.contains("Woodblock"));
         assert!(screen.contains("Visual only"));
+    }
+
+    #[test]
+    fn renders_live_view_full_and_40x12_with_upcoming_presets_and_pending_transition() {
+        use crate::domain::{Preset, Setlist};
+        use crate::tui::app::TuiOptions;
+
+        let setlist = Setlist::new(
+            "Friday Gig",
+            vec![
+                Preset::new("Opener", Tempo::new(124.0).unwrap(), Bar::four_four()),
+                Preset::new(
+                    "Balkan 7/8",
+                    Tempo::new(144.0).unwrap(),
+                    Bar::new("7/8".parse().unwrap()),
+                ),
+                Preset::new(
+                    "Encore",
+                    Tempo::new(156.0).unwrap(),
+                    Bar::new("3/4".parse().unwrap()),
+                ),
+            ],
+        );
+        let controller =
+            PlaybackController::visual_only(setlist.presets[0].tempo, setlist.presets[0].bar, None);
+        let mut app = App::with_options(
+            controller,
+            TuiOptions {
+                view_mode: ViewMode::Live,
+                active_setlist: setlist,
+                active_preset_index: Some(0),
+                ..TuiOptions::default()
+            },
+        );
+        app.controller_mut().start();
+        app.tick(Duration::from_millis(300));
+        // Queue next Preset while playing.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+
+        let full = render_to_string(&app, 100, 28);
+        assert!(full.contains("LIVE VIEW"));
+        assert!(!full.contains("[2] Rhythm & Accents"));
+        assert!(full.contains("Opener"));
+        assert!(full.contains("NEXT BAR: Balkan 7/8"));
+        assert!(full.contains("Encore"));
+
+        // Live View degrades gracefully at 40x12 keeping Tempo, Meter, and active Preset legible.
+        let compact = render_to_string(&app, 40, 12);
+        assert!(!compact.contains("Terminal too small"));
+        assert!(compact.contains("124.0 BPM"));
+        assert!(compact.contains("Opener"));
     }
 
     #[test]

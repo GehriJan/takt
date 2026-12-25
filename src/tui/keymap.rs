@@ -241,6 +241,7 @@ impl Default for Keymap {
         // Rehearsal View numbered panes & Vim directional pane movement
         km.insert_default(Action::FocusMetronome, &[KeyBinding::char('1')]);
         km.insert_default(Action::FocusRhythm, &[KeyBinding::char('2')]);
+        km.insert_default(Action::FocusSetlist, &[KeyBinding::char('3')]);
         km.insert_default(Action::FocusSound, &[KeyBinding::char('4')]);
         km.insert_default(
             Action::NextPane,
@@ -267,8 +268,17 @@ impl Default for Keymap {
             &[KeyBinding::new(KeyCode::Char('l'), KeyModifiers::CONTROL)],
         );
 
-        // Visual, Theme Picker & overlays
+        // Setlist & Preset controls
+        km.insert_default(Action::NextPreset, &[KeyBinding::char('n')]);
+        km.insert_default(Action::PrevPreset, &[KeyBinding::char('p')]);
+        km.insert_default(
+            Action::SaveSetlist,
+            &[KeyBinding::new(KeyCode::Char('s'), KeyModifiers::CONTROL)],
+        );
+
+        // Visual, Live View toggle, Theme Picker & overlays
         km.insert_default(Action::TogglePendulum, &[KeyBinding::char('P')]);
+        km.insert_default(Action::ToggleView, &[KeyBinding::char('v')]);
         km.insert_default(Action::OpenThemePicker, &[KeyBinding::char('T')]);
         km.insert_default(Action::ToggleHelp, &[KeyBinding::char('?')]);
 
