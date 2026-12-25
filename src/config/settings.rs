@@ -1,14 +1,45 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::keymap::{Action, KeySpec};
-use crate::config::paths::config_file;
+use crate::config::paths::{config_file, expand_tilde};
 use crate::config::theme::{ThemeOverride, ThemePalette, builtin_themes, resolve_themes};
+
+/// Top-level TUI view mode: **Rehearsal View** (numbered workbench) or **Live View**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Rehearsal,
+    Live,
+}
+
+impl ViewMode {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Rehearsal => Self::Live,
+            Self::Live => Self::Rehearsal,
+        }
+    }
+}
+
+impl FromStr for ViewMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rehearsal" => Ok(Self::Rehearsal),
+            "live" => Ok(Self::Live),
+            _ => Err(format!(
+                "invalid default_view '{raw}': expected 'rehearsal' or 'live'"
+            )),
+        }
+    }
+}
 
 /// Initial visualizer style configured in `config.toml` or via `--visualizer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,6 +126,9 @@ struct RawConfig {
     kit: Option<String>,
     device: Option<String>,
     visualizer: Option<String>,
+    default_view: Option<String>,
+    #[serde(default)]
+    setlist_dirs: Vec<String>,
     #[serde(default)]
     themes: BTreeMap<String, ThemeOverride>,
     #[serde(default)]
@@ -109,6 +143,8 @@ pub struct AppConfig {
     pub kit: Option<String>,
     pub device: Option<String>,
     pub visualizer: VisualizerStyle,
+    pub default_view: ViewMode,
+    pub setlist_dirs: Vec<PathBuf>,
     pub keymap: BTreeMap<Action, Vec<KeySpec>>,
 }
 
@@ -120,6 +156,8 @@ impl Default for AppConfig {
             kit: None,
             device: None,
             visualizer: VisualizerStyle::default(),
+            default_view: ViewMode::default(),
+            setlist_dirs: Vec::new(),
             keymap: BTreeMap::new(),
         }
     }
@@ -202,6 +240,25 @@ pub fn parse_config_toml(content: &str, source: &str) -> Result<AppConfig, Confi
         None => VisualizerStyle::default(),
     };
 
+    let default_view = match raw.default_view.as_deref() {
+        Some(v) => v
+            .parse::<ViewMode>()
+            .map_err(|detail| ConfigError::InvalidField {
+                origin: source.to_owned(),
+                field: "default_view".to_owned(),
+                detail,
+            })?,
+        None => ViewMode::default(),
+    };
+
+    let setlist_dirs: Vec<PathBuf> = raw
+        .setlist_dirs
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| expand_tilde(&s))
+        .collect();
+
     let mut keymap = BTreeMap::new();
     for (action_name, binding_val) in raw.keymap {
         let Some(action) = Action::from_config_name(&action_name) else {
@@ -252,6 +309,8 @@ pub fn parse_config_toml(content: &str, source: &str) -> Result<AppConfig, Confi
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
         visualizer,
+        default_view,
+        setlist_dirs,
         keymap,
     };
 
@@ -294,6 +353,8 @@ theme = "my-gig"
 kit = "percussion"
 device = "USB Audio"
 visualizer = "sweep"
+default_view = "live"
+setlist_dirs = ["~/notes/setlists", "/tmp/gigs"]
 
 [themes.my-gig]
 base = "gruvbox-dark"
@@ -310,6 +371,10 @@ open_theme_picker = "ctrl+t"
         assert_eq!(cfg.kit.as_deref(), Some("percussion"));
         assert_eq!(cfg.device.as_deref(), Some("USB Audio"));
         assert_eq!(cfg.visualizer, VisualizerStyle::Sweep);
+        assert_eq!(cfg.default_view, ViewMode::Live);
+        assert_eq!(cfg.setlist_dirs.len(), 2);
+        assert!(cfg.setlist_dirs[0].ends_with("notes/setlists"));
+        assert_eq!(cfg.setlist_dirs[1], PathBuf::from("/tmp/gigs"));
 
         let theme = cfg.resolve_theme(None).unwrap();
         assert_eq!(theme.name, "my-gig");

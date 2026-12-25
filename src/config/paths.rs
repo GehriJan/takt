@@ -21,9 +21,38 @@ pub fn config_file(config_dir: &Path) -> PathBuf {
     config_dir.join("config.toml")
 }
 
+/// Path to the user's global **Presets** file (`<config_dir>/presets.yaml`).
+pub fn presets_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("presets.yaml")
+}
+
 /// Directory containing custom **Sound Kit** folders (`<config_dir>/kits`).
 pub fn kits_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("kits")
+}
+
+/// Expands a leading `~` or `~/` using `$HOME` (or `%USERPROFILE%` on Windows).
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    expand_tilde_with_home(
+        raw,
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+    )
+}
+
+fn expand_tilde_with_home(raw: &str, home: Option<OsString>) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(home) = non_empty_path(home) {
+        if trimmed == "~" {
+            return home;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
