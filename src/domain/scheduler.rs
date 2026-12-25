@@ -13,6 +13,8 @@ pub struct ScheduledPulse {
     pub subdivision_index: u8,
     /// [`Accent`] of the base pulse this pulse belongs to.
     pub accent: Accent,
+    /// `true` on the exact downbeat where a queued next-Bar change took effect.
+    pub applied_pending: bool,
 }
 
 impl ScheduledPulse {
@@ -214,11 +216,13 @@ impl Scheduler {
             }
 
             let at_downbeat = self.next_pulse_index == 0 && self.next_subdivision_index == 0;
+            let mut applied_pending = false;
             if at_downbeat && self.pending.is_some() {
                 // The old Bar ends exactly here; the new structure starts from this anchor.
                 self.apply_pending();
                 self.anchor_sample = target_f;
                 self.anchor_bar_index = self.next_bar_index;
+                applied_pending = true;
             }
 
             on_pulse(ScheduledPulse {
@@ -227,6 +231,7 @@ impl Scheduler {
                 pulse_index: self.next_pulse_index,
                 subdivision_index: self.next_subdivision_index,
                 accent: self.bar.accent_at(self.next_pulse_index),
+                applied_pending,
             });
 
             self.next_subdivision_index += 1;

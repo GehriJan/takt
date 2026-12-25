@@ -12,8 +12,8 @@ use takt::config::{
     AppConfig, SetlistFileInfo, config_dir, discover_setlists, find_global_preset, load_config,
     load_global_presets, load_setlist, presets_file,
 };
-use takt::domain::{Bar, Preset, Setlist};
-use takt::tui::app::{SetlistSource, TuiOptions};
+use takt::domain::{Bar, Setlist};
+use takt::tui::app::{SetlistSession, SetlistSource, TuiOptions};
 use takt::tui::backend::PlaybackController;
 use takt::tui::keymap::Keymap;
 use takt::tui::run_tui;
@@ -52,11 +52,7 @@ fn main() -> ExitCode {
 struct SessionSetup {
     app_config: AppConfig,
     engine_config: EngineConfig,
-    global_presets: Vec<Preset>,
-    discovered_setlists: Vec<SetlistFileInfo>,
-    active_setlist: Setlist,
-    active_setlist_source: SetlistSource,
-    active_preset_index: Option<usize>,
+    setlist: SetlistSession,
     swing_notice: Option<String>,
 }
 
@@ -144,11 +140,13 @@ fn resolve_session(cli: &Cli) -> Result<SessionSetup, String> {
     Ok(SessionSetup {
         app_config,
         engine_config,
-        global_presets,
-        discovered_setlists,
-        active_setlist,
-        active_setlist_source,
-        active_preset_index,
+        setlist: SetlistSession {
+            global_presets,
+            discovered_setlists,
+            active_setlist,
+            active_source: active_setlist_source,
+            active_preset_index,
+        },
         swing_notice,
     })
 }
@@ -178,11 +176,7 @@ fn run_interactive(cli: Cli) -> Result<(), String> {
             .resolved_visualizer(setup.app_config.visualizer)
             .shows_pendulum(),
         view_mode: cli.resolved_view(setup.app_config.default_view),
-        global_presets: setup.global_presets,
-        discovered_setlists: setup.discovered_setlists,
-        active_setlist: setup.active_setlist,
-        active_setlist_source: setup.active_setlist_source,
-        active_preset_index: setup.active_preset_index,
+        setlist: setup.setlist,
         config_dir: setup.engine_config.config_dir.clone(),
         initial_notice: setup.swing_notice,
     };

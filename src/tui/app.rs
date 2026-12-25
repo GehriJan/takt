@@ -139,16 +139,25 @@ pub enum SetlistSource {
     ExternalFile { path: PathBuf },
 }
 
-impl SetlistSource {
-    pub fn file_path(&self) -> Option<&PathBuf> {
-        match self {
-            Self::GlobalPresets { path } => path.as_ref(),
-            Self::ExternalFile { path } => Some(path),
-        }
-    }
+/// Bundled Setlist & Presets state passed from startup into the TUI.
+#[derive(Debug, Clone)]
+pub struct SetlistSession {
+    pub global_presets: Vec<Preset>,
+    pub discovered_setlists: Vec<SetlistFileInfo>,
+    pub active_setlist: Setlist,
+    pub active_source: SetlistSource,
+    pub active_preset_index: Option<usize>,
+}
 
-    pub fn is_external(&self) -> bool {
-        matches!(self, Self::ExternalFile { .. })
+impl Default for SetlistSession {
+    fn default() -> Self {
+        Self {
+            global_presets: Vec::new(),
+            discovered_setlists: Vec::new(),
+            active_setlist: Setlist::new("Global Presets", Vec::new()),
+            active_source: SetlistSource::GlobalPresets { path: None },
+            active_preset_index: None,
+        }
     }
 }
 
@@ -194,11 +203,7 @@ pub struct TuiOptions {
     pub keymap: Keymap,
     pub show_pendulum: bool,
     pub view_mode: ViewMode,
-    pub global_presets: Vec<Preset>,
-    pub discovered_setlists: Vec<SetlistFileInfo>,
-    pub active_setlist: Setlist,
-    pub active_setlist_source: SetlistSource,
-    pub active_preset_index: Option<usize>,
+    pub setlist: SetlistSession,
     pub config_dir: Option<PathBuf>,
     pub initial_notice: Option<String>,
 }
@@ -212,11 +217,7 @@ impl Default for TuiOptions {
             keymap: Keymap::default(),
             show_pendulum: true,
             view_mode: ViewMode::Rehearsal,
-            global_presets: Vec::new(),
-            discovered_setlists: Vec::new(),
-            active_setlist: Setlist::new("Global Presets", Vec::new()),
-            active_setlist_source: SetlistSource::GlobalPresets { path: None },
-            active_preset_index: None,
+            setlist: SetlistSession::default(),
             config_dir: None,
             initial_notice: None,
         }
@@ -256,11 +257,7 @@ pub struct App {
     rhythm_field: RhythmField,
     accent_cursor: u8,
     sound_field: SoundField,
-    global_presets: Vec<Preset>,
-    discovered_setlists: Vec<SetlistFileInfo>,
-    active_setlist: Setlist,
-    active_setlist_source: SetlistSource,
-    active_preset_index: Option<usize>,
+    setlist: SetlistSession,
     pending_preset_index: Option<usize>,
     setlist_cursor: usize,
     setlist_dirty: bool,
@@ -292,9 +289,10 @@ impl App {
             .active_theme_index
             .min(options.themes.len().saturating_sub(1));
         let setlist_cursor = options
+            .setlist
             .active_preset_index
             .unwrap_or(0)
-            .min(options.active_setlist.len().saturating_sub(1));
+            .min(options.setlist.active_setlist.len().saturating_sub(1));
 
         Self {
             controller,
@@ -308,11 +306,7 @@ impl App {
             rhythm_field: RhythmField::Meter,
             accent_cursor: 0,
             sound_field: SoundField::SoundKit,
-            global_presets: options.global_presets,
-            discovered_setlists: options.discovered_setlists,
-            active_setlist: options.active_setlist,
-            active_setlist_source: options.active_setlist_source,
-            active_preset_index: options.active_preset_index,
+            setlist: options.setlist,
             pending_preset_index: None,
             setlist_cursor,
             setlist_dirty: false,
@@ -329,14 +323,10 @@ impl App {
     /// Advances the internal session clock and playback controller by `dt`.
     pub fn tick(&mut self, dt: Duration) {
         self.elapsed = self.elapsed.saturating_add(dt);
-        let promoted = self.controller.tick(dt);
-        if promoted {
-            if let Some(idx) = self.pending_preset_index.take() {
-                self.active_preset_index = Some(idx);
-            }
-            if let Some(err) = self.controller.take_promotion_error() {
-                self.status_notice = Some(format!("Kit error: {err}"));
-            }
+        if self.controller.tick(dt)
+            && let Some(idx) = self.pending_preset_index.take()
+        {
+            self.setlist.active_preset_index = Some(idx);
         }
         self.clamp_accent_cursor();
     }
@@ -378,7 +368,7 @@ impl App {
                     if !self.controller.is_playing()
                         && let Some(idx) = self.pending_preset_index.take()
                     {
-                        self.active_preset_index = Some(idx);
+                        self.setlist.active_preset_index = Some(idx);
                     }
                     return;
                 }
@@ -440,63 +430,18 @@ impl App {
                     self.save_active_setlist();
                     return;
                 }
-                Action::FocusMetronome => {
+                Action::FocusMetronome
+                | Action::FocusRhythm
+                | Action::FocusSetlist
+                | Action::FocusSound
+                | Action::NextPane
+                | Action::PrevPane
+                | Action::PaneLeft
+                | Action::PaneRight
+                | Action::PaneUp
+                | Action::PaneDown => {
                     if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = Pane::Metronome;
-                    }
-                    return;
-                }
-                Action::FocusRhythm => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = Pane::Rhythm;
-                    }
-                    return;
-                }
-                Action::FocusSetlist => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = Pane::Setlist;
-                    }
-                    return;
-                }
-                Action::FocusSound => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = Pane::Sound;
-                    }
-                    return;
-                }
-                Action::NextPane => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = self.focused_pane.next();
-                    }
-                    return;
-                }
-                Action::PrevPane => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.focused_pane = self.focused_pane.prev();
-                    }
-                    return;
-                }
-                Action::PaneLeft => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.move_pane_left();
-                    }
-                    return;
-                }
-                Action::PaneRight => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.move_pane_right();
-                    }
-                    return;
-                }
-                Action::PaneUp => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.move_pane_up();
-                    }
-                    return;
-                }
-                Action::PaneDown => {
-                    if self.view_mode == ViewMode::Rehearsal {
-                        self.move_pane_down();
+                        self.handle_pane_navigation(action);
                     }
                     return;
                 }
@@ -561,12 +506,28 @@ impl App {
         }
     }
 
+    fn handle_pane_navigation(&mut self, action: Action) {
+        match action {
+            Action::FocusMetronome => self.focused_pane = Pane::Metronome,
+            Action::FocusRhythm => self.focused_pane = Pane::Rhythm,
+            Action::FocusSetlist => self.focused_pane = Pane::Setlist,
+            Action::FocusSound => self.focused_pane = Pane::Sound,
+            Action::NextPane => self.focused_pane = self.focused_pane.next(),
+            Action::PrevPane => self.focused_pane = self.focused_pane.prev(),
+            Action::PaneLeft => self.move_pane_left(),
+            Action::PaneRight => self.move_pane_right(),
+            Action::PaneUp => self.move_pane_up(),
+            Action::PaneDown => self.move_pane_down(),
+            _ => {}
+        }
+    }
+
     fn move_pane_row_prev(&mut self) {
         match self.focused_pane {
             Pane::Rhythm => self.rhythm_field = self.rhythm_field.prev(),
             Pane::Setlist => {
-                if !self.active_setlist.is_empty() {
-                    let len = self.active_setlist.len();
+                if !self.setlist.active_setlist.is_empty() {
+                    let len = self.setlist.active_setlist.len();
                     self.setlist_cursor = (self.setlist_cursor + len - 1) % len;
                 }
             }
@@ -579,8 +540,9 @@ impl App {
         match self.focused_pane {
             Pane::Rhythm => self.rhythm_field = self.rhythm_field.next(),
             Pane::Setlist => {
-                if !self.active_setlist.is_empty() {
-                    self.setlist_cursor = (self.setlist_cursor + 1) % self.active_setlist.len();
+                if !self.setlist.active_setlist.is_empty() {
+                    self.setlist_cursor =
+                        (self.setlist_cursor + 1) % self.setlist.active_setlist.len();
                 }
             }
             Pane::Sound => self.sound_field = self.sound_field.next(),
@@ -623,8 +585,10 @@ impl App {
     fn handle_setlist_local_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
-                if !self.active_setlist.is_empty() {
-                    let idx = self.setlist_cursor.min(self.active_setlist.len() - 1);
+                if !self.setlist.active_setlist.is_empty() {
+                    let idx = self
+                        .setlist_cursor
+                        .min(self.setlist.active_setlist.len() - 1);
                     self.apply_preset_at(idx);
                 }
             }
@@ -642,13 +606,15 @@ impl App {
     }
 
     fn step_preset(&mut self, delta: isize) {
-        let len = self.active_setlist.len();
+        let len = self.setlist.active_setlist.len();
         if len == 0 {
             self.status_notice = Some("No Presets in active Setlist".to_owned());
             return;
         }
 
-        let reference = self.pending_preset_index.or(self.active_preset_index);
+        let reference = self
+            .pending_preset_index
+            .or(self.setlist.active_preset_index);
         let next_idx = match reference {
             None => {
                 if delta >= 0 {
@@ -676,7 +642,7 @@ impl App {
     }
 
     fn apply_preset_at(&mut self, index: usize) {
-        let Some(preset) = self.active_setlist.get(index).cloned() else {
+        let Some(preset) = self.setlist.active_setlist.get(index).cloned() else {
             return;
         };
         match self.controller.apply_preset(&preset) {
@@ -685,7 +651,7 @@ impl App {
                     self.pending_preset_index = Some(index);
                     self.status_notice = Some(format!("Next Bar: {}", preset.name));
                 } else {
-                    self.active_preset_index = Some(index);
+                    self.setlist.active_preset_index = Some(index);
                     self.pending_preset_index = None;
                     self.status_notice = Some(format!("Preset: {}", preset.name));
                 }
@@ -698,18 +664,20 @@ impl App {
     }
 
     fn reorder_selected_preset(&mut self, delta: isize) {
-        if self.active_setlist.len() < 2 {
+        if self.setlist.active_setlist.len() < 2 {
             return;
         }
-        let old = self.setlist_cursor.min(self.active_setlist.len() - 1);
+        let old = self
+            .setlist_cursor
+            .min(self.setlist.active_setlist.len() - 1);
         let moved = if delta < 0 {
-            self.active_setlist.move_up(old)
+            self.setlist.active_setlist.move_up(old)
         } else {
-            self.active_setlist.move_down(old)
+            self.setlist.active_setlist.move_down(old)
         };
         if let Some(new_idx) = moved {
             self.setlist_cursor = new_idx;
-            remap_index_after_swap(&mut self.active_preset_index, old, new_idx);
+            remap_index_after_swap(&mut self.setlist.active_preset_index, old, new_idx);
             remap_index_after_swap(&mut self.pending_preset_index, old, new_idx);
             self.setlist_dirty = true;
             self.status_notice = Some("Reordered in memory (press s to save)".to_owned());
@@ -718,22 +686,28 @@ impl App {
 
     fn add_current_as_preset(&mut self, name: String) {
         let preset = self.controller.snapshot_as_preset(name.clone());
-        self.active_setlist.presets.push(preset);
-        let new_idx = self.active_setlist.len() - 1;
+        self.setlist.active_setlist.presets.push(preset);
+        let new_idx = self.setlist.active_setlist.len() - 1;
         self.setlist_cursor = new_idx;
-        self.active_preset_index = Some(new_idx);
+        self.setlist.active_preset_index = Some(new_idx);
         self.setlist_dirty = true;
         self.status_notice = Some(format!("Added Preset '{name}' in memory (press s to save)"));
     }
 
     fn update_selected_preset_from_current(&mut self) {
-        if self.active_setlist.is_empty() {
+        if self.setlist.active_setlist.is_empty() {
             self.status_notice = Some("No Preset selected (press a to add)".to_owned());
             return;
         }
-        let idx = self.setlist_cursor.min(self.active_setlist.len() - 1);
-        let name = self.active_setlist.presets[idx].name.clone();
-        self.active_setlist.presets[idx] = self.controller.snapshot_as_preset(name.clone());
+        let idx = self
+            .setlist_cursor
+            .min(self.setlist.active_setlist.len() - 1);
+        let existing = &self.setlist.active_setlist.presets[idx];
+        let name = existing.name.clone();
+        let base_preset = existing.base_preset.clone();
+        let mut updated = self.controller.snapshot_as_preset(name.clone());
+        updated.base_preset = base_preset;
+        self.setlist.active_setlist.presets[idx] = updated;
         self.setlist_dirty = true;
         self.status_notice = Some(format!(
             "Updated Preset '{name}' in memory (press s to save)"
@@ -742,9 +716,13 @@ impl App {
 
     /// Writes the active Setlist or global Presets to disk ONLY on explicit user Save.
     fn save_active_setlist(&mut self) {
-        match &self.active_setlist_source {
+        match &self.setlist.active_source {
             SetlistSource::ExternalFile { path } => {
-                match save_setlist(path, &self.active_setlist) {
+                match save_setlist(
+                    path,
+                    &self.setlist.active_setlist,
+                    &self.setlist.global_presets,
+                ) {
                     Ok(()) => {
                         self.setlist_dirty = false;
                         self.status_notice = Some(format!("Saved Setlist: {}", path.display()));
@@ -763,10 +741,10 @@ impl App {
                         Some("Cannot save: no config directory resolved".to_owned());
                     return;
                 };
-                match save_global_presets(&dest, &self.active_setlist.presets) {
+                match save_global_presets(&dest, &self.setlist.active_setlist.presets) {
                     Ok(()) => {
-                        self.global_presets = self.active_setlist.presets.clone();
-                        self.active_setlist_source = SetlistSource::GlobalPresets {
+                        self.setlist.global_presets = self.setlist.active_setlist.presets.clone();
+                        self.setlist.active_source = SetlistSource::GlobalPresets {
                             path: Some(dest.clone()),
                         };
                         self.setlist_dirty = false;
@@ -780,9 +758,10 @@ impl App {
         }
     }
 
-    /// Switches between Global Presets and discovered external YAML Setlists.
+    /// Switches between Global Presets and discovered external YAML Setlists, skipping past
+    /// any invalid YAML file rather than getting stuck on it.
     fn cycle_setlist_source(&mut self, delta: isize) {
-        if self.discovered_setlists.is_empty() {
+        if self.setlist.discovered_setlists.is_empty() {
             return;
         }
         if self.setlist_dirty {
@@ -792,44 +771,70 @@ impl App {
         }
 
         // Slot 0 = Global Presets; slots 1..=N = discovered external Setlist files.
-        let total = 1 + self.discovered_setlists.len();
-        let current_slot = match &self.active_setlist_source {
+        let total = 1 + self.setlist.discovered_setlists.len();
+        let current_slot = match &self.setlist.active_source {
             SetlistSource::GlobalPresets { .. } => 0,
             SetlistSource::ExternalFile { path } => self
+                .setlist
                 .discovered_setlists
                 .iter()
                 .position(|info| &info.path == path)
                 .map(|i| i + 1)
                 .unwrap_or(0),
         };
-        let next_slot = (current_slot as isize + delta).rem_euclid(total as isize) as usize;
 
-        if next_slot == 0 {
-            self.active_setlist = Setlist::new("Global Presets", self.global_presets.clone());
-            self.active_setlist_source = SetlistSource::GlobalPresets {
-                path: self.config_dir.as_deref().map(presets_file),
-            };
-            self.active_preset_index = None;
-            self.pending_preset_index = None;
-            self.setlist_cursor = 0;
-            self.status_notice = Some("Switched to Global Presets".to_owned());
-        } else {
-            let info = self.discovered_setlists[next_slot - 1].clone();
-            match load_setlist(&info.path, &self.global_presets) {
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let mut skipped_error: Option<String> = None;
+
+        for offset in 1..=total {
+            let candidate = (current_slot as isize + step * offset as isize)
+                .rem_euclid(total as isize) as usize;
+            if candidate == 0 {
+                self.setlist.active_setlist =
+                    Setlist::new("Global Presets", self.setlist.global_presets.clone());
+                self.setlist.active_source = SetlistSource::GlobalPresets {
+                    path: self.config_dir.as_deref().map(presets_file),
+                };
+                self.setlist.active_preset_index = None;
+                self.pending_preset_index = None;
+                self.setlist_cursor = 0;
+                self.status_notice = Some(match skipped_error {
+                    Some(err) => format!("Switched to Global Presets (skipped broken file: {err})"),
+                    None => "Switched to Global Presets".to_owned(),
+                });
+                return;
+            }
+
+            let info = self.setlist.discovered_setlists[candidate - 1].clone();
+            match load_setlist(&info.path, &self.setlist.global_presets) {
                 Ok(loaded) => {
                     let name = loaded.name.clone();
-                    self.active_setlist = loaded;
-                    self.active_setlist_source = SetlistSource::ExternalFile { path: info.path };
-                    self.active_preset_index = None;
+                    self.setlist.active_setlist = loaded;
+                    self.setlist.active_source = SetlistSource::ExternalFile { path: info.path };
+                    self.setlist.active_preset_index = None;
                     self.pending_preset_index = None;
                     self.setlist_cursor = 0;
-                    self.status_notice = Some(format!("Loaded Setlist: {name}"));
+                    self.status_notice = Some(match skipped_error {
+                        Some(err) => format!("Loaded Setlist: {name} (skipped: {err})"),
+                        None => format!("Loaded Setlist: {name}"),
+                    });
+                    return;
                 }
                 Err(err) => {
-                    self.status_notice = Some(format!("Setlist load failed: {err}"));
+                    skipped_error = Some(err.to_string());
                 }
             }
         }
+
+        if let Some(err) = skipped_error {
+            self.status_notice = Some(format!("Setlist load failed: {err}"));
+        }
+    }
+
+    fn queue_bar_edit(&mut self, next_bar: Bar) {
+        self.controller.change_bar(next_bar);
+        self.pending_preset_index = None;
+        self.clamp_accent_cursor();
     }
 
     fn handle_rhythm_local_key(&mut self, key: KeyEvent) {
@@ -877,12 +882,7 @@ impl App {
                 let next_idx = (idx + delta).rem_euclid(COMMON_METERS.len() as isize) as usize;
                 let (num, den) = COMMON_METERS[next_idx];
                 if let Ok(meter) = Meter::new(num, den) {
-                    let next_bar = Bar::new(meter)
-                        .with_subdivision(current.subdivision())
-                        .with_swing(current.swing());
-                    self.controller.change_bar(next_bar);
-                    self.pending_preset_index = None;
-                    self.clamp_accent_cursor();
+                    self.queue_bar_edit(current.with_meter_preserving_feel(meter));
                 }
             }
             RhythmField::Grouping => {
@@ -897,8 +897,7 @@ impl App {
                     .unwrap_or(0);
                 let next_idx = (idx + delta).rem_euclid(candidates.len() as isize) as usize;
                 if let Ok(next_bar) = current.with_grouping(candidates[next_idx]) {
-                    self.controller.change_bar(next_bar);
-                    self.pending_preset_index = None;
+                    self.queue_bar_edit(next_bar);
                 }
             }
             RhythmField::BeatUnit => {
@@ -908,9 +907,7 @@ impl App {
                     .map(|i| i as isize)
                     .unwrap_or(4);
                 let next_idx = (idx + delta).rem_euclid(BeatUnit::ALL.len() as isize) as usize;
-                let next_bar = current.with_beat_unit(BeatUnit::ALL[next_idx]);
-                self.controller.change_bar(next_bar);
-                self.pending_preset_index = None;
+                self.queue_bar_edit(current.with_beat_unit(BeatUnit::ALL[next_idx]));
             }
             RhythmField::Subdivision => {
                 let cur = i16::from(current.subdivision().count());
@@ -918,9 +915,7 @@ impl App {
                 if next != current.subdivision().count()
                     && let Ok(sub) = Subdivision::new(next)
                 {
-                    let next_bar = current.with_subdivision(sub);
-                    self.controller.change_bar(next_bar);
-                    self.pending_preset_index = None;
+                    self.queue_bar_edit(current.with_subdivision(sub));
                 }
             }
             RhythmField::Swing => {
@@ -931,9 +926,7 @@ impl App {
                 if let Ok(swing) = Swing::from_percent(pct)
                     && swing != current.swing()
                 {
-                    let next_bar = current.with_swing(swing);
-                    self.controller.change_bar(next_bar);
-                    self.pending_preset_index = None;
+                    self.queue_bar_edit(current.with_swing(swing));
                 }
             }
             RhythmField::Accents => {
@@ -1049,13 +1042,11 @@ impl App {
                     },
                     InputKind::Meter => match raw.parse::<Meter>() {
                         Ok(meter) => {
-                            let cur = *self.controller.edited_bar();
-                            let next_bar = Bar::new(meter)
-                                .with_subdivision(cur.subdivision())
-                                .with_swing(cur.swing());
-                            self.controller.change_bar(next_bar);
-                            self.pending_preset_index = None;
-                            self.clamp_accent_cursor();
+                            let next_bar = self
+                                .controller
+                                .edited_bar()
+                                .with_meter_preserving_feel(meter);
+                            self.queue_bar_edit(next_bar);
                             self.text_input = None;
                         }
                         Err(err) => {
@@ -1069,8 +1060,7 @@ impl App {
                             let cur = *self.controller.edited_bar();
                             match cur.with_grouping(grouping) {
                                 Ok(next_bar) => {
-                                    self.controller.change_bar(next_bar);
-                                    self.pending_preset_index = None;
+                                    self.queue_bar_edit(next_bar);
                                     self.text_input = None;
                                 }
                                 Err(err) => {
@@ -1220,19 +1210,15 @@ impl App {
     }
 
     pub fn active_setlist(&self) -> &Setlist {
-        &self.active_setlist
-    }
-
-    pub fn active_setlist_source(&self) -> &SetlistSource {
-        &self.active_setlist_source
+        &self.setlist.active_setlist
     }
 
     pub fn discovered_setlists(&self) -> &[SetlistFileInfo] {
-        &self.discovered_setlists
+        &self.setlist.discovered_setlists
     }
 
     pub const fn active_preset_index(&self) -> Option<usize> {
-        self.active_preset_index
+        self.setlist.active_preset_index
     }
 
     pub const fn pending_preset_index(&self) -> Option<usize> {
@@ -1343,9 +1329,12 @@ mod tests {
         App::with_options(
             controller,
             TuiOptions {
-                active_setlist: setlist,
-                active_setlist_source: SetlistSource::ExternalFile { path },
-                active_preset_index: Some(0),
+                setlist: SetlistSession {
+                    active_setlist: setlist,
+                    active_source: SetlistSource::ExternalFile { path },
+                    active_preset_index: Some(0),
+                    ..SetlistSession::default()
+                },
                 ..TuiOptions::default()
             },
         )
@@ -1492,6 +1481,50 @@ mod tests {
         assert!(saved.contains("Encore"));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cycling_discovered_setlists_skips_invalid_yaml_instead_of_getting_stuck() {
+        let dir = std::env::temp_dir().join("takt-test-skip-broken-setlist");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let broken = dir.join("01-broken.yaml");
+        let valid = dir.join("02-valid.yaml");
+        std::fs::write(&broken, "presets:\n  - [invalid").unwrap();
+        std::fs::write(
+            &valid,
+            "name: \"Valid Set\"\npresets:\n  - name: \"Song One\"\n    tempo: 118\n",
+        )
+        .unwrap();
+
+        let controller = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        let mut app = App::with_options(
+            controller,
+            TuiOptions {
+                setlist: SetlistSession {
+                    discovered_setlists: vec![
+                        SetlistFileInfo {
+                            path: broken,
+                            display_name: "01-broken".to_owned(),
+                        },
+                        SetlistFileInfo {
+                            path: valid,
+                            display_name: "02-valid".to_owned(),
+                        },
+                    ],
+                    ..SetlistSession::default()
+                },
+                ..TuiOptions::default()
+            },
+        );
+
+        app.handle_key(press(KeyCode::Char('3')));
+        app.handle_key(press(KeyCode::Char('l')));
+        assert_eq!(app.active_setlist().name, "Valid Set");
+        assert!(app.status_notice().unwrap().contains("skipped"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

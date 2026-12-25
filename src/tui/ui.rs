@@ -1718,7 +1718,7 @@ mod tests {
     #[test]
     fn renders_live_view_full_and_40x12_with_upcoming_presets_and_pending_transition() {
         use crate::domain::{Preset, Setlist};
-        use crate::tui::app::TuiOptions;
+        use crate::tui::app::{SetlistSession, TuiOptions};
 
         let setlist = Setlist::new(
             "Friday Gig",
@@ -1742,8 +1742,11 @@ mod tests {
             controller,
             TuiOptions {
                 view_mode: ViewMode::Live,
-                active_setlist: setlist,
-                active_preset_index: Some(0),
+                setlist: SetlistSession {
+                    active_setlist: setlist,
+                    active_preset_index: Some(0),
+                    ..SetlistSession::default()
+                },
                 ..TuiOptions::default()
             },
         );

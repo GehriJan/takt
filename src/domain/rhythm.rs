@@ -638,6 +638,20 @@ impl Bar {
         Self::new(Meter::FOUR_FOUR)
     }
 
+    /// Returns a [`Bar`] with `meter`, preserving the current Bar if `meter` is unchanged or
+    /// preserving **Subdivision** and **Swing** while adopting `meter`'s natural Beat Unit,
+    /// Grouping, and default Accents when `meter` changes.
+    #[must_use]
+    pub fn with_meter_preserving_feel(self, meter: Meter) -> Self {
+        if meter == self.meter {
+            self
+        } else {
+            Self::new(meter)
+                .with_subdivision(self.subdivision)
+                .with_swing(self.swing)
+        }
+    }
+
     /// Overrides the [`BeatUnit`] that [`Tempo`] refers to. Keeps the [`Grouping`] and Accents.
     #[must_use]
     pub fn with_beat_unit(mut self, beat_unit: BeatUnit) -> Self {

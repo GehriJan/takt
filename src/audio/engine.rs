@@ -17,10 +17,13 @@ const MAX_CHUNK_EVENTS: usize = 64;
 
 /// Commands sent from the control/UI thread to the real-time audio callback.
 ///
-/// Pushing or popping commands never allocates on the audio thread. For custom
-/// [`SoundKit::Custom`] values, [`AudioEngine`] retains a reference on the control
-/// thread so the audio callback never drops the final `Arc`.
+/// Pushing or popping commands never allocates on the audio thread. `ChangeBar`
+/// stores `Bar` inline (rather than `Box<Bar>`) so popping/dropping commands in
+/// the audio callback never frees heap memory. For custom [`SoundKit::Custom`]
+/// values, [`AudioEngine`] retains a reference on the control thread so the audio
+/// callback never drops the final `Arc`.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
     Start,
     Stop,
@@ -32,11 +35,14 @@ pub enum AudioCommand {
         pulse_index: u8,
         accent: Accent,
     },
-    /// Replaces the [`Bar`] structure (and optionally the [`Tempo`], for a **Preset** switch).
-    /// Immediate when stopped; queued for the next Bar boundary while playing.
+    /// Replaces the [`Bar`] structure (and optionally **Tempo**, **Sound Kit**, and mix balance
+    /// for a **Preset** switch). Immediate when stopped; queued for the next Bar boundary while
+    /// playing (last write wins).
     ChangeBar {
         bar: Bar,
         tempo: Option<Tempo>,
+        kit: Option<SoundKit>,
+        mix: Option<MixVolumes>,
     },
     /// Swaps the active **Sound Kit** immediately for subsequent pulses.
     SetKit(SoundKit),
@@ -181,6 +187,8 @@ impl AtomicPlaybackState {
 pub struct AudioProcessor {
     scheduler: Scheduler,
     mixer: VoicePool,
+    pending_kit: Option<SoundKit>,
+    pending_mix: Option<MixVolumes>,
     commands: Consumer<AudioCommand>,
     state: Arc<AtomicPlaybackState>,
 }
@@ -216,23 +224,54 @@ impl AudioProcessor {
         Self {
             scheduler: Scheduler::new(sample_rate, tempo, bar),
             mixer: VoicePool::with_kit_and_mix(sample_rate, kit, mix),
+            pending_kit: None,
+            pending_mix: None,
             commands,
             state,
+        }
+    }
+
+    fn apply_pending_audio(&mut self) {
+        if let Some(kit) = self.pending_kit.take() {
+            self.mixer.set_kit(kit);
+        }
+        if let Some(mix) = self.pending_mix.take() {
+            self.mixer.set_master_gain(mix.master);
+            self.mixer.set_beat_gain(mix.beat);
+            self.mixer.set_subdivision_gain(mix.subdivision);
         }
     }
 
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.commands.pop() {
             match cmd {
-                AudioCommand::Start => self.scheduler.start(),
-                AudioCommand::Stop => self.scheduler.stop(),
+                AudioCommand::Start => {
+                    self.apply_pending_audio();
+                    self.scheduler.start();
+                }
+                AudioCommand::Stop => {
+                    self.apply_pending_audio();
+                    self.scheduler.stop();
+                }
                 AudioCommand::SetTempo(tempo) => self.scheduler.set_tempo(tempo),
                 AudioCommand::SetMuted(muted) => self.mixer.set_muted(muted),
                 AudioCommand::SetAccent {
                     pulse_index,
                     accent,
                 } => self.scheduler.set_accent(pulse_index, accent),
-                AudioCommand::ChangeBar { bar, tempo } => self.scheduler.change_bar(bar, tempo),
+                AudioCommand::ChangeBar {
+                    bar,
+                    tempo,
+                    kit,
+                    mix,
+                } => {
+                    self.scheduler.change_bar(bar, tempo);
+                    self.pending_kit = kit;
+                    self.pending_mix = mix;
+                    if !self.scheduler.is_playing() {
+                        self.apply_pending_audio();
+                    }
+                }
                 AudioCommand::SetKit(kit) => self.mixer.set_kit(kit),
                 AudioCommand::SetMasterGain(gain) => self.mixer.set_master_gain(gain),
                 AudioCommand::SetBeatGain(gain) => self.mixer.set_beat_gain(gain),
@@ -261,6 +300,7 @@ impl AudioProcessor {
                 pulse_index: 0,
                 subdivision_index: 0,
                 accent: Accent::Mute,
+                applied_pending: false,
             }; MAX_CHUNK_EVENTS];
             let mut event_count = 0usize;
 
@@ -275,6 +315,9 @@ impl AudioProcessor {
             for local_frame in 0..chunk_frames {
                 while event_idx < event_count && events[event_idx].frame_offset == local_frame {
                     let event = events[event_idx];
+                    if event.applied_pending {
+                        self.apply_pending_audio();
+                    }
                     self.mixer.trigger(event.accent, event.is_subdivision());
                     event_idx += 1;
                 }
@@ -420,7 +463,50 @@ impl AudioEngine {
         if let Some(t) = tempo {
             self.tempo = t;
         }
-        self.send(AudioCommand::ChangeBar { bar, tempo })
+        self.send(AudioCommand::ChangeBar {
+            bar,
+            tempo,
+            kit: None,
+            mix: None,
+        })
+    }
+
+    /// Applies or queues a full **Preset** transition (Bar, Tempo, pre-decoded Sound Kit, and
+    /// mix balance) atomically on the real-time audio thread at the next Bar boundary.
+    ///
+    /// Custom sample kits are decoded and resampled off the audio thread before queuing and
+    /// retained on the control thread so the audio callback performs zero allocations or frees.
+    pub fn change_bar_with_preset(
+        &mut self,
+        bar: Bar,
+        tempo: Tempo,
+        kit_name: Option<&str>,
+        mix: MixVolumes,
+    ) -> Result<Option<SoundKit>, AudioError> {
+        let clamped_mix = mix.clamped();
+        let loaded_kit = match kit_name {
+            Some(name) if !name.eq_ignore_ascii_case(&self.kit_name) => {
+                let kit = load_kit(name, self.sample_rate, self.config_dir.as_deref())?;
+                if let Some(data) = kit.custom_data() {
+                    self.retained_kits.push(Arc::clone(data));
+                }
+                self.kit_name = kit.id().to_owned();
+                self.active_kit = kit.clone();
+                Some(kit)
+            }
+            _ => None,
+        };
+
+        self.bar = bar;
+        self.tempo = tempo;
+        self.mix = clamped_mix;
+        self.send(AudioCommand::ChangeBar {
+            bar,
+            tempo: Some(tempo),
+            kit: loaded_kit.clone(),
+            mix: Some(clamped_mix),
+        });
+        Ok(loaded_kit)
     }
 
     pub fn set_master_gain(&mut self, gain: f32) -> bool {
@@ -742,20 +828,46 @@ mod tests {
         proc.render_interleaved(&mut buf, 1);
 
         let seven_eight = Bar::new("7/8".parse().unwrap());
+        let custom_kit = SoundKit::Custom(Arc::new(SampleKitData {
+            id: "boundary-test".to_owned(),
+            display_name: "Boundary Test".to_owned(),
+            sample_rate: 48_000,
+            strong: vec![0.5_f32; 128].into_boxed_slice(),
+            medium: vec![0.3_f32; 128].into_boxed_slice(),
+            soft: vec![0.2_f32; 128].into_boxed_slice(),
+            subdivision: None,
+        }));
         tx.push(AudioCommand::ChangeBar {
             bar: seven_eight,
             tempo: None,
+            kit: Some(custom_kit),
+            mix: Some(MixVolumes {
+                master: 0.5,
+                beat: 1.0,
+                subdivision: 1.0,
+            }),
         })
         .unwrap();
         proc.render_interleaved(&mut buf, 1);
         assert!(state.load_snapshot().change_pending);
         assert_eq!(proc.scheduler.bar().meter().numerator(), 4);
 
-        // Cross the 4/4 Bar boundary at 96,000 samples.
-        let mut long = vec![0.0_f32; 96_000];
-        proc.render_interleaved(&mut long, 1);
+        // Cross the 4/4 Bar boundary at exactly sample 96,000 (currently at sample 2,048).
+        let mut until_boundary = vec![0.0_f32; 96_000 - 2_048];
+        proc.render_interleaved(&mut until_boundary, 1);
+        assert!(state.load_snapshot().change_pending);
+
+        // Beat 1 of Bar 1 starts at sample 96,000 with the new Sound Kit & mix immediately!
+        let mut downbeat = vec![0.0_f32; 64];
+        proc.render_interleaved(&mut downbeat, 1);
         assert!(!state.load_snapshot().change_pending);
         assert_eq!(proc.scheduler.bar().meter().numerator(), 7);
+        // Custom kit strong sample (0.5) rendered on exact downbeat frame 0 of Bar 1.
+        assert!(
+            downbeat[0] > 0.1,
+            "expected new Sound Kit click on exact downbeat of Bar 1, got {}",
+            downbeat[0]
+        );
     }
 
     #[test]

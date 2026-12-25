@@ -172,15 +172,7 @@ impl Cli {
     pub fn resolved_bar_with_preset(&self, preset: Option<&Preset>) -> Result<Bar, DomainError> {
         let mut bar = match (preset, self.meter) {
             (Some(p), None) => p.bar,
-            (Some(p), Some(meter)) => {
-                if meter == p.bar.meter() {
-                    p.bar
-                } else {
-                    Bar::new(meter)
-                        .with_subdivision(p.bar.subdivision())
-                        .with_swing(p.bar.swing())
-                }
-            }
+            (Some(p), Some(meter)) => p.bar.with_meter_preserving_feel(meter),
             (None, Some(meter)) => Bar::new(meter),
             (None, None) => Bar::four_four(),
         };

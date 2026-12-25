@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::audio::{
     AudioEngine, AudioError, AudioStatus, EngineConfig, KitInfo, MixVolumes, list_kits,
 };
-use crate::domain::{Accent, Bar, PlaybackSnapshot, Preset, PresetMix, Tempo, VisualClock};
+use crate::domain::{Accent, Bar, PlaybackSnapshot, Preset, Tempo, VisualClock};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -26,7 +26,8 @@ struct PendingChange {
     bar: Bar,
     tempo: Option<Tempo>,
     preset_name: Option<String>,
-    kit: Option<String>,
+    kit_id: Option<String>,
+    kit_display_name: Option<String>,
     mix: Option<MixVolumes>,
     queued_bar_index: u64,
     seen_pending: bool,
@@ -59,7 +60,6 @@ pub struct PlaybackController {
     available_kits: Vec<KitInfo>,
     device_query: Option<String>,
     config_dir: Option<PathBuf>,
-    last_promotion_error: Option<String>,
 }
 
 impl PlaybackController {
@@ -96,7 +96,6 @@ impl PlaybackController {
                 available_kits,
                 device_query: fallback_cfg.device_name,
                 config_dir: fallback_cfg.config_dir,
-                last_promotion_error: None,
             }),
             Err(
                 err @ (AudioError::Kit(_)
@@ -142,7 +141,6 @@ impl PlaybackController {
             available_kits,
             device_query: cfg.device_name,
             config_dir: cfg.config_dir,
-            last_promotion_error: None,
         }
     }
 
@@ -205,18 +203,16 @@ impl PlaybackController {
             self.tempo = tempo;
         }
         if let Some(mix) = pending.mix {
-            self.set_mix(mix);
+            self.mix = mix;
         }
-        if let Some(kit_id) = pending.kit.as_deref()
-            && !kit_id.eq_ignore_ascii_case(&self.kit_id)
-            && let Err(err) = self.select_kit(kit_id)
-        {
-            self.last_promotion_error = Some(err);
+        if let Some(kit_id) = pending.kit_id {
+            self.kit_id = kit_id;
+            if let Some(display_name) = pending.kit_display_name
+                && let OutputMode::Audio { kit_name, .. } = &mut self.mode
+            {
+                *kit_name = display_name;
+            }
         }
-    }
-
-    pub fn take_promotion_error(&mut self) -> Option<String> {
-        self.last_promotion_error.take()
     }
 
     pub fn start(&mut self) {
@@ -312,12 +308,8 @@ impl PlaybackController {
     }
 
     /// Applies a structural [`Bar`] edit: immediate when stopped, queued for the next Bar
-    /// boundary while playing (last write wins).
+    /// boundary while playing (last write wins, cancelling any previously pending Preset).
     pub fn change_bar(&mut self, bar: Bar) {
-        let preserved_tempo = self.pending.as_ref().and_then(|p| p.tempo);
-        let preserved_kit = self.pending.as_ref().and_then(|p| p.kit.clone());
-        let preserved_mix = self.pending.as_ref().and_then(|p| p.mix);
-
         if !self.playing {
             self.active_bar = bar;
             self.pending = None;
@@ -325,10 +317,11 @@ impl PlaybackController {
             let queued_bar_index = self.snapshot().bar_index;
             self.pending = Some(PendingChange {
                 bar,
-                tempo: preserved_tempo,
+                tempo: None,
                 preset_name: None,
-                kit: preserved_kit,
-                mix: preserved_mix,
+                kit_id: None,
+                kit_display_name: None,
+                mix: None,
                 queued_bar_index,
                 seen_pending: false,
             });
@@ -336,10 +329,10 @@ impl PlaybackController {
 
         match &mut self.driver {
             Driver::Audio { engine, .. } => {
-                engine.change_bar(bar, preserved_tempo);
+                engine.change_bar(bar, None);
             }
             Driver::Visual(clock) => {
-                clock.change_bar(bar, preserved_tempo);
+                clock.change_bar(bar, None);
                 if let Some(pending) = &mut self.pending {
                     pending.seen_pending = clock.snapshot().change_pending;
                 }
@@ -348,59 +341,75 @@ impl PlaybackController {
     }
 
     /// Loads a [`Preset`]: applies immediately when stopped, or queues the entire transition
-    /// (Bar, Tempo, Sound Kit, and mix balance) for the next Bar boundary while playing
-    /// (last write wins).
+    /// (Bar, Tempo, pre-decoded Sound Kit, and mix balance) on the real-time audio thread for
+    /// the exact next Bar boundary while playing (last write wins).
     pub fn apply_preset(&mut self, preset: &Preset) -> Result<(), String> {
-        let target_mix = MixVolumes {
-            master: preset.mix.master,
-            beat: preset.mix.beat,
-            subdivision: preset.mix.subdivision,
-        }
-        .clamped();
+        let target_mix = preset.mix.clamped();
+
+        let (pending_kit_id, pending_kit_display) = match &mut self.driver {
+            Driver::Audio { engine, .. } => {
+                let loaded = engine
+                    .change_bar_with_preset(
+                        preset.bar,
+                        preset.tempo,
+                        preset.kit.as_deref(),
+                        target_mix,
+                    )
+                    .map_err(|err| err.to_string())?;
+                match loaded {
+                    Some(kit) => (
+                        Some(kit.id().to_owned()),
+                        Some(kit.display_name().to_owned()),
+                    ),
+                    None => (None, None),
+                }
+            }
+            Driver::Visual(clock) => {
+                let kit_info = match preset.kit.as_deref() {
+                    Some(name) => {
+                        let found = self
+                            .available_kits
+                            .iter()
+                            .find(|k| k.id.eq_ignore_ascii_case(name))
+                            .ok_or_else(|| format!("unknown sound kit '{name}'"))?;
+                        (Some(found.id.clone()), Some(found.display_name.clone()))
+                    }
+                    None => (None, None),
+                };
+                clock.change_bar(preset.bar, Some(preset.tempo));
+                kit_info
+            }
+        };
 
         if !self.playing {
             self.active_bar = preset.bar;
             self.tempo = preset.tempo;
-            self.pending = None;
-            match &mut self.driver {
-                Driver::Audio { engine, .. } => {
-                    engine.change_bar(preset.bar, Some(preset.tempo));
-                }
-                Driver::Visual(clock) => {
-                    clock.change_bar(preset.bar, Some(preset.tempo));
-                }
+            self.mix = target_mix;
+            if let Some(kit_id) = pending_kit_id {
+                self.kit_id = kit_id;
             }
-            self.set_mix(target_mix);
-            if let Some(kit_id) = preset.kit.as_deref()
-                && !kit_id.eq_ignore_ascii_case(&self.kit_id)
+            if let Some(display_name) = pending_kit_display
+                && let OutputMode::Audio { kit_name, .. } = &mut self.mode
             {
-                self.select_kit(kit_id)?;
+                *kit_name = display_name;
             }
+            self.pending = None;
             return Ok(());
         }
 
         let queued_bar_index = self.snapshot().bar_index;
+        let seen_pending =
+            matches!(self.driver, Driver::Visual(_)) && self.snapshot().change_pending;
         self.pending = Some(PendingChange {
             bar: preset.bar,
             tempo: Some(preset.tempo),
             preset_name: Some(preset.name.clone()),
-            kit: preset.kit.clone(),
+            kit_id: pending_kit_id,
+            kit_display_name: pending_kit_display,
             mix: Some(target_mix),
             queued_bar_index,
-            seen_pending: false,
+            seen_pending,
         });
-
-        match &mut self.driver {
-            Driver::Audio { engine, .. } => {
-                engine.change_bar(preset.bar, Some(preset.tempo));
-            }
-            Driver::Visual(clock) => {
-                clock.change_bar(preset.bar, Some(preset.tempo));
-                if let Some(pending) = &mut self.pending {
-                    pending.seen_pending = clock.snapshot().change_pending;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -416,19 +425,15 @@ impl PlaybackController {
         let kit = self
             .pending
             .as_ref()
-            .and_then(|p| p.kit.clone())
+            .and_then(|p| p.kit_id.clone())
             .unwrap_or_else(|| self.kit_id.clone());
         Preset {
             name: name.into(),
+            base_preset: None,
             tempo,
             bar,
             kit: Some(kit),
-            mix: PresetMix {
-                master: mix.master,
-                beat: mix.beat,
-                subdivision: mix.subdivision,
-            }
-            .clamped(),
+            mix: mix.clamped(),
         }
     }
 
@@ -477,13 +482,6 @@ impl PlaybackController {
         let next_name = self.available_kits[next].display_name.clone();
         self.select_kit(&next_id)?;
         Ok(next_name)
-    }
-
-    fn set_mix(&mut self, mix: MixVolumes) {
-        let clamped = mix.clamped();
-        self.set_master_gain(clamped.master);
-        self.set_beat_gain(clamped.beat);
-        self.set_subdivision_gain(clamped.subdivision);
     }
 
     pub fn set_master_gain(&mut self, gain: f32) {
@@ -702,6 +700,32 @@ mod tests {
         assert_eq!(ctrl.bar().meter().to_string(), "7/8");
         assert_eq!(ctrl.active_kit_id(), "percussion");
         assert!((ctrl.mix().subdivision - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn manual_change_bar_cancels_abandoned_preset_tempo_kit_and_mix() {
+        let mut ctrl = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        ctrl.start();
+        ctrl.tick(Duration::from_millis(400));
+
+        let mut queued = Preset::new(
+            "Balkan",
+            Tempo::new(150.0).unwrap(),
+            Bar::new("7/8".parse().unwrap()),
+        );
+        queued.kit = Some("percussion".to_owned());
+        queued.mix.subdivision = 0.4;
+        ctrl.apply_preset(&queued).unwrap();
+
+        // Manual Rhythm edit supersedes the pending Preset (last write wins).
+        ctrl.change_bar(Bar::new("3/4".parse().unwrap()));
+        assert_eq!(ctrl.pending_preset_name(), None);
+
+        ctrl.tick(Duration::from_millis(1_700));
+        assert_eq!(ctrl.bar().meter().to_string(), "3/4");
+        assert_eq!(ctrl.tempo().bpm(), 120.0);
+        assert_eq!(ctrl.active_kit_id(), "woodblock");
+        assert!((ctrl.mix().subdivision - 1.0).abs() < 1e-6);
     }
 
     #[test]

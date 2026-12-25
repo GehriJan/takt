@@ -3,43 +3,13 @@ use std::sync::Arc;
 use crate::audio::dsp::{ClickTier, DspVoice};
 use crate::audio::kit::{SampleKitData, SoundKit};
 use crate::domain::Accent;
+pub use crate::domain::MixVolumes;
 
 /// Fixed polyphony limit for the pre-allocated voice pool on the audio thread.
 pub const VOICE_POOL_SIZE: usize = 16;
 
 /// Exponential gain-smoothing time constant (5 ms prevents audible clicks/pops on gain steps).
 const GAIN_SMOOTH_TAU_SECS: f32 = 0.005;
-
-/// Independent linear gain levels for the metronome mix buses (`0.0..=2.0`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MixVolumes {
-    pub master: f32,
-    pub beat: f32,
-    pub subdivision: f32,
-}
-
-impl MixVolumes {
-    pub const MIN_GAIN: f32 = 0.0;
-    pub const MAX_GAIN: f32 = 2.0;
-
-    pub fn clamped(self) -> Self {
-        Self {
-            master: clamp_gain(self.master),
-            beat: clamp_gain(self.beat),
-            subdivision: clamp_gain(self.subdivision),
-        }
-    }
-}
-
-impl Default for MixVolumes {
-    fn default() -> Self {
-        Self {
-            master: 1.0,
-            beat: 1.0,
-            subdivision: 1.0,
-        }
-    }
-}
 
 #[inline]
 fn clamp_gain(gain: f32) -> f32 {

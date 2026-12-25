@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::config::paths::presets_file;
 use crate::domain::{
-    Bar, BeatUnit, Grouping, Meter, Preset, PresetMix, Setlist, Subdivision, Swing, Tempo,
+    Bar, BeatUnit, Grouping, Meter, MixVolumes, Preset, Setlist, Subdivision, Swing, Tempo,
     format_accent_pattern, parse_accent_pattern,
 };
 
@@ -282,10 +282,22 @@ pub fn discover_setlists(dirs: &[PathBuf]) -> Vec<SetlistFileInfo> {
 }
 
 /// Explicitly writes a **Setlist** to `path` as clean YAML (called ONLY on user Save).
-pub fn save_setlist(path: &Path, setlist: &Setlist) -> Result<(), PresetError> {
+///
+/// Entries that reference a global **Preset** (`base_preset`) preserve their `preset:`
+/// reference and serialize only overridden fields when the referenced Preset exists in
+/// `global_presets`.
+pub fn save_setlist(
+    path: &Path,
+    setlist: &Setlist,
+    global_presets: &[Preset],
+) -> Result<(), PresetError> {
     let doc = SetlistDocumentYaml {
         name: Some(setlist.name.clone()),
-        presets: setlist.presets.iter().map(preset_to_yaml).collect(),
+        presets: setlist
+            .presets
+            .iter()
+            .map(|p| preset_to_setlist_yaml(p, global_presets))
+            .collect(),
     };
     let yaml = serde_yaml::to_string(&doc).map_err(|err| PresetError::InvalidEntry {
         origin: path.display().to_string(),
@@ -327,6 +339,122 @@ fn write_yaml_file(path: &Path, content: &str) -> Result<(), PresetError> {
     })
 }
 
+fn round_tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn preset_to_setlist_yaml(preset: &Preset, global_presets: &[Preset]) -> PresetEntryYaml {
+    let Some(ref_name) = preset.base_preset.as_deref() else {
+        return preset_to_yaml(preset);
+    };
+    let Some(base) = global_presets
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case(ref_name))
+    else {
+        return preset_to_yaml(preset);
+    };
+
+    let name = if preset.name == base.name {
+        None
+    } else {
+        Some(preset.name.clone())
+    };
+    let tempo = if (preset.tempo.bpm() - base.tempo.bpm()).abs() < 1e-9 {
+        None
+    } else {
+        Some(preset.tempo.bpm())
+    };
+    let meter_changed = preset.bar.meter() != base.bar.meter();
+    let meter = if meter_changed {
+        Some(preset.bar.meter().to_string())
+    } else {
+        None
+    };
+    let base_bar_after_meter = base.bar.with_meter_preserving_feel(preset.bar.meter());
+    let beat_unit = if preset.bar.beat_unit() != base_bar_after_meter.beat_unit() {
+        Some(preset.bar.beat_unit().to_string())
+    } else {
+        None
+    };
+    let grouping = if preset.bar.grouping() != base_bar_after_meter.grouping() {
+        Some(preset.bar.grouping().to_string())
+    } else {
+        None
+    };
+    let subdivision = if preset.bar.subdivision() != base_bar_after_meter.subdivision() {
+        Some(preset.bar.subdivision().count())
+    } else {
+        None
+    };
+    let swing =
+        if (preset.bar.swing().percent() - base_bar_after_meter.swing().percent()).abs() > 1e-6 {
+            Some(SwingYaml::Number(round_tenth(preset.bar.swing().percent())))
+        } else {
+            None
+        };
+    let bar_after_grouping = if let Some(ref g_str) = grouping
+        && let Ok(g) = g_str.parse::<Grouping>()
+    {
+        base_bar_after_meter
+            .with_grouping(g)
+            .unwrap_or(base_bar_after_meter)
+    } else {
+        base_bar_after_meter
+    };
+    let accents = if preset.bar.accents() != bar_after_grouping.accents() {
+        Some(format_accent_pattern(preset.bar.accents()))
+    } else {
+        None
+    };
+    let kit = if preset.kit != base.kit {
+        preset.kit.clone()
+    } else {
+        None
+    };
+    let mix = diff_mix_yaml(preset.mix, base.mix);
+
+    PresetEntryYaml {
+        preset: Some(base.name.clone()),
+        name,
+        tempo,
+        meter,
+        beat_unit,
+        grouping,
+        subdivision,
+        swing,
+        accents,
+        kit,
+        mix,
+    }
+}
+
+fn diff_mix_yaml(current: MixVolumes, base: MixVolumes) -> Option<MixYaml> {
+    let master = if (current.master - base.master).abs() > 1e-4 {
+        Some((current.master * 100.0).round())
+    } else {
+        None
+    };
+    let beat = if (current.beat - base.beat).abs() > 1e-4 {
+        Some((current.beat * 100.0).round())
+    } else {
+        None
+    };
+    let subdivision = if (current.subdivision - base.subdivision).abs() > 1e-4 {
+        Some((current.subdivision * 100.0).round())
+    } else {
+        None
+    };
+    if master.is_none() && beat.is_none() && subdivision.is_none() {
+        None
+    } else {
+        Some(MixYaml {
+            master,
+            beat,
+            subdivision,
+        })
+    }
+}
+
 fn preset_to_yaml(preset: &Preset) -> PresetEntryYaml {
     let bar = &preset.bar;
     let grouping = if bar.grouping().is_simple() {
@@ -342,9 +470,9 @@ fn preset_to_yaml(preset: &Preset) -> PresetEntryYaml {
     let swing = if bar.swing().is_straight() {
         None
     } else {
-        Some(SwingYaml::Number(bar.swing().percent().round()))
+        Some(SwingYaml::Number(round_tenth(bar.swing().percent())))
     };
-    let mix = if preset.mix == PresetMix::default() {
+    let mix = if preset.mix == MixVolumes::default() {
         None
     } else {
         Some(MixYaml {
@@ -431,13 +559,7 @@ fn resolve_entry(
             let meter: Meter = meter_raw
                 .parse()
                 .map_err(|e: crate::domain::DomainError| make_err("meter", e.to_string()))?;
-            if meter == b.bar.meter() {
-                b.bar
-            } else {
-                Bar::new(meter)
-                    .with_subdivision(b.bar.subdivision())
-                    .with_swing(b.bar.swing())
-            }
+            b.bar.with_meter_preserving_feel(meter)
         }
         (None, Some(meter_raw)) => {
             let meter: Meter = meter_raw
@@ -499,6 +621,7 @@ fn resolve_entry(
 
     Ok(Preset {
         name,
+        base_preset: base.map(|b| b.name),
         tempo,
         bar,
         kit,
@@ -694,31 +817,57 @@ presets:
             .with_grouping("2+2+3".parse().unwrap())
             .unwrap()
             .with_subdivision(Subdivision::new(2).unwrap())
-            .with_swing(Swing::from_percent(60.0).unwrap());
+            .with_swing(Swing::from_percent(62.5).unwrap());
         let mut p = Preset::new("Balkan", Tempo::new(136.5).unwrap(), bar);
         p.kit = Some("percussion".to_owned());
-        p.mix = PresetMix {
+        p.mix = MixVolumes {
             master: 0.9,
             beat: 1.0,
             subdivision: 0.55,
         };
-        let setlist = Setlist::new("Tour Set", vec![p.clone()]);
+
+        let global_jazz = Preset::new(
+            "Jazz Swing",
+            Tempo::new(132.0).unwrap(),
+            Bar::four_four()
+                .with_subdivision(Subdivision::new(2).unwrap())
+                .with_swing(Swing::from_percent(66.5).unwrap()),
+        );
+        let mut ref_entry = global_jazz.clone();
+        ref_entry.base_preset = Some("Jazz Swing".to_owned());
+        ref_entry.name = "Opener Swing".to_owned();
+        ref_entry.tempo = Tempo::new(148.0).unwrap();
+
+        let globals = vec![global_jazz];
+        let setlist = Setlist::new("Tour Set", vec![ref_entry.clone(), p.clone()]);
         let path = tmp.join("tour.yaml");
-        save_setlist(&path, &setlist).unwrap();
+        save_setlist(&path, &setlist, &globals).unwrap();
         fs::write(tmp.join("notes.txt"), "ignore me").unwrap();
+
+        // Explicit save preserves `preset: Jazz Swing` reference and fractional swing!
+        let saved_text = fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("preset: Jazz Swing"));
+        assert!(saved_text.contains("62.5"));
 
         let discovered = discover_setlists(&[tmp.clone(), tmp.join("missing-dir")]);
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].display_name, "tour");
 
-        let reloaded = load_setlist(&path, &[]).unwrap();
+        let reloaded = load_setlist(&path, &globals).unwrap();
         assert_eq!(reloaded.name, "Tour Set");
-        assert_eq!(reloaded.presets.len(), 1);
-        assert_eq!(reloaded.presets[0].name, p.name);
-        assert_eq!(reloaded.presets[0].tempo, p.tempo);
-        assert_eq!(reloaded.presets[0].bar, p.bar);
-        assert_eq!(reloaded.presets[0].kit, p.kit);
-        assert!((reloaded.presets[0].mix.subdivision - 0.55).abs() < 1e-3);
+        assert_eq!(reloaded.presets.len(), 2);
+        assert_eq!(
+            reloaded.presets[0].base_preset.as_deref(),
+            Some("Jazz Swing")
+        );
+        assert_eq!(reloaded.presets[0].name, "Opener Swing");
+        assert_eq!(reloaded.presets[0].tempo.bpm(), 148.0);
+        assert!((reloaded.presets[0].bar.swing().percent() - 66.5).abs() < 1e-6);
+        assert_eq!(reloaded.presets[1].name, p.name);
+        assert_eq!(reloaded.presets[1].tempo, p.tempo);
+        assert_eq!(reloaded.presets[1].bar, p.bar);
+        assert_eq!(reloaded.presets[1].kit, p.kit);
+        assert!((reloaded.presets[1].mix.subdivision - 0.55).abs() < 1e-3);
 
         let _ = fs::remove_dir_all(&tmp);
     }

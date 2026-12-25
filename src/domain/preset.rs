@@ -1,28 +1,38 @@
 use crate::domain::rhythm::{Accent, Bar, DomainError, Tempo};
 
-/// Mix balance captured by a [`Preset`] (`0.0..=2.0`, where `1.0` is `100%`).
+/// Independent linear gain controls for Master, Beat, and Subdivision audio channels
+/// (`0.0..=2.0`, where `1.0` is `100%`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PresetMix {
+pub struct MixVolumes {
     pub master: f32,
     pub beat: f32,
     pub subdivision: f32,
 }
 
-impl PresetMix {
+impl MixVolumes {
     pub const MIN_GAIN: f32 = 0.0;
     pub const MAX_GAIN: f32 = 2.0;
 
+    /// Clamps every channel to [`Self::MIN_GAIN`]..=[`Self::MAX_GAIN`], replacing non-finite
+    /// values with `1.0`.
     #[must_use]
     pub fn clamped(self) -> Self {
+        fn clamp_gain(v: f32) -> f32 {
+            if v.is_finite() {
+                v.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN)
+            } else {
+                1.0
+            }
+        }
         Self {
-            master: self.master.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
-            beat: self.beat.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
-            subdivision: self.subdivision.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
+            master: clamp_gain(self.master),
+            beat: clamp_gain(self.beat),
+            subdivision: clamp_gain(self.subdivision),
         }
     }
 }
 
-impl Default for PresetMix {
+impl Default for MixVolumes {
     fn default() -> Self {
         Self {
             master: 1.0,
@@ -37,20 +47,23 @@ impl Default for PresetMix {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preset {
     pub name: String,
+    /// Optional global Preset name this Setlist entry inherits from (`preset:` in YAML).
+    pub base_preset: Option<String>,
     pub tempo: Tempo,
     pub bar: Bar,
     pub kit: Option<String>,
-    pub mix: PresetMix,
+    pub mix: MixVolumes,
 }
 
 impl Preset {
     pub fn new(name: impl Into<String>, tempo: Tempo, bar: Bar) -> Self {
         Self {
             name: name.into(),
+            base_preset: None,
             tempo,
             bar,
             kit: None,
-            mix: PresetMix::default(),
+            mix: MixVolumes::default(),
         }
     }
 }
