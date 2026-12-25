@@ -157,6 +157,18 @@ pub enum BeatUnit {
 }
 
 impl BeatUnit {
+    /// All supported [`BeatUnit`] note values ordered from longest to shortest.
+    pub const ALL: [Self; 8] = [
+        Self::Whole,
+        Self::DottedHalf,
+        Self::Half,
+        Self::DottedQuarter,
+        Self::Quarter,
+        Self::DottedEighth,
+        Self::Eighth,
+        Self::Sixteenth,
+    ];
+
     /// Duration of this beat unit measured in quarter notes.
     #[inline]
     pub const fn quarter_note_ratio(self) -> f64 {
@@ -226,6 +238,39 @@ impl Accent {
     #[inline]
     pub const fn is_audible(self) -> bool {
         !matches!(self, Self::Mute)
+    }
+
+    /// Cycles to the next [`Accent`] tier: Strong → Medium → Soft → Mute → Strong.
+    #[inline]
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Strong => Self::Medium,
+            Self::Medium => Self::Soft,
+            Self::Soft => Self::Mute,
+            Self::Mute => Self::Strong,
+        }
+    }
+
+    /// Cycles to the previous [`Accent`] tier: Strong → Mute → Soft → Medium → Strong.
+    #[inline]
+    pub const fn cycle_prev(self) -> Self {
+        match self {
+            Self::Strong => Self::Mute,
+            Self::Medium => Self::Strong,
+            Self::Soft => Self::Medium,
+            Self::Mute => Self::Soft,
+        }
+    }
+
+    /// Canonical display name for UI labels.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Strong => "Strong",
+            Self::Medium => "Medium",
+            Self::Soft => "Soft",
+            Self::Mute => "Mute",
+        }
     }
 }
 
@@ -639,6 +684,11 @@ impl Bar {
         if pulse_index < self.pulse_count() {
             self.accents[usize::from(pulse_index)] = accent;
         }
+    }
+
+    /// Resets all base pulse accents to the natural defaults for the current [`Grouping`].
+    pub fn reset_accents(&mut self) {
+        self.accents = default_accents(&self.grouping);
     }
 
     #[inline]
