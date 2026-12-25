@@ -1,11 +1,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::domain::{Bar, PlaybackSnapshot};
-use crate::tui::app::App;
+use crate::domain::{Accent, Bar, PlaybackSnapshot};
+use crate::tui::app::{App, InputKind, Pane, RhythmField, SoundField};
 use crate::tui::backend::OutputMode;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
@@ -16,10 +16,17 @@ use crate::tui::widgets::{
 pub const MIN_TERMINAL_WIDTH: u16 = 40;
 pub const MIN_TERMINAL_HEIGHT: u16 = 12;
 
-/// Renders the entire `takt` TUI frame.
+/// Renders the entire `takt` Rehearsal View frame.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let theme = app.theme();
+
+    if theme.background != Color::Reset {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme.background).fg(theme.text)),
+            area,
+        );
+    }
 
     if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
         render_too_small(frame, area, theme);
@@ -27,17 +34,153 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     let snapshot = app.snapshot();
-    let bar = app.controller().bar();
-
-    let use_big_header = area.height >= 21 && area.width >= 60;
-    let show_pendulum = app.show_pendulum()
-        && ((use_big_header && area.height >= 24) || (!use_big_header && area.height >= 17));
     let footer_height: u16 = if area.height >= 15 { 2 } else { 1 };
 
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(footer_height)])
+        .split(area);
+
+    let main_area = outer[0];
+    let footer_area = outer[1];
+
+    // Wide multi-pane Rehearsal View workbench: [1] Metronome (largest) on left,
+    // [2] Rhythm & Accents (top-right) and [4] Sound Kit & Mix (bottom-right).
+    if main_area.width >= 78 && main_area.height >= 17 {
+        let side_w = (main_area.width * 38 / 100).clamp(32, 46);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(44), Constraint::Length(side_w)])
+            .split(main_area);
+
+        let right_panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+            .split(cols[1]);
+
+        render_metronome_pane(frame, cols[0], app, &snapshot);
+        render_rhythm_pane(frame, right_panes[0], app);
+        render_sound_pane(frame, right_panes[1], app);
+    } else {
+        // Responsive narrow/short layout: compact pane selector strip + focused pane.
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(6)])
+            .split(main_area);
+
+        render_pane_strip(frame, stacked[0], app);
+        match app.focused_pane() {
+            Pane::Metronome => render_metronome_pane(frame, stacked[1], app, &snapshot),
+            Pane::Rhythm => render_rhythm_pane(frame, stacked[1], app),
+            Pane::Sound => render_sound_pane(frame, stacked[1], app),
+        }
+    }
+
+    render_footer(frame, footer_area, app);
+
+    if app.text_input().is_some() {
+        render_text_input_modal(frame, area, app);
+    }
+    if app.show_help() {
+        render_help_modal(frame, area, theme);
+    }
+}
+
+fn pane_block(pane: Pane, focused: bool, suffix: Option<&str>, theme: &Theme) -> Block<'static> {
+    let border_color = if focused {
+        theme.border_focused
+    } else {
+        theme.border
+    };
+    let mut title_spans = vec![Span::styled(
+        format!(" [{}] {} ", pane.number(), pane.title()),
+        Style::default()
+            .fg(if focused {
+                theme.border_focused
+            } else {
+                theme.text_muted
+            })
+            .add_modifier(if focused {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+    )];
+    if let Some(extra) = suffix {
+        title_spans.push(Span::styled(
+            format!("{extra} "),
+            Style::default()
+                .fg(theme.pending)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(Line::from(title_spans))
+}
+
+fn render_pane_strip(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let focused = app.focused_pane();
+    let mut spans = Vec::new();
+    for (i, pane) in [Pane::Metronome, Pane::Rhythm, Pane::Sound]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::default().fg(theme.border)));
+        }
+        let label = match pane {
+            Pane::Metronome => "[1] Metronome",
+            Pane::Rhythm => "[2] Rhythm",
+            Pane::Sound => "[4] Sound",
+        };
+        let style = if pane == focused {
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        spans.push(Span::styled(label, style));
+    }
+    if app.controller().is_change_pending() {
+        spans.push(Span::styled(
+            "  [NEXT BAR]",
+            Style::default()
+                .fg(theme.pending)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_metronome_pane(frame: &mut Frame, area: Rect, app: &App, snapshot: &PlaybackSnapshot) {
+    let theme = app.theme();
+    let ctrl = app.controller();
+    let bar = ctrl.bar();
+    let focused = app.focused_pane() == Pane::Metronome;
+    let pending_suffix = ctrl
+        .pending_bar()
+        .map(|pending| format!("· NEXT BAR: {} ", describe_bar_short(pending)));
+
+    let block = pane_block(Pane::Metronome, focused, pending_suffix.as_deref(), theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let use_big_header = inner.height >= 16 && inner.width >= 38;
+    let show_pendulum = app.show_pendulum()
+        && ((use_big_header && inner.height >= 20) || (!use_big_header && inner.height >= 13));
+
     let header_height = if use_big_header {
-        BIG_FONT_HEIGHT + 3
-    } else if area.height >= 14 {
-        3
+        BIG_FONT_HEIGHT + 2
+    } else if inner.height >= 10 {
+        2
     } else {
         1
     };
@@ -45,44 +188,402 @@ pub fn render(frame: &mut Frame, app: &App) {
     let constraints = if show_pendulum {
         vec![
             Constraint::Length(header_height),
-            Constraint::Min(5),
-            Constraint::Length(if area.height >= 26 { 9 } else { 7 }),
-            Constraint::Length(footer_height),
+            Constraint::Min(4),
+            Constraint::Length(if inner.height >= 22 { 7 } else { 5 }),
         ]
     } else {
-        vec![
-            Constraint::Length(header_height),
-            Constraint::Min(4),
-            Constraint::Length(footer_height),
-        ]
+        vec![Constraint::Length(header_height), Constraint::Min(3)]
     };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
-        .split(area);
+        .split(inner);
 
     if use_big_header {
-        render_big_header(frame, chunks[0], app, &snapshot);
+        render_big_header(frame, chunks[0], app, snapshot);
     } else {
-        render_compact_header(frame, chunks[0], app, &snapshot);
+        render_compact_header(frame, chunks[0], app, snapshot);
     }
 
     if show_pendulum {
-        render_pendulum_panel(frame, chunks[1], bar, &snapshot, theme);
-        render_timeline_panel(frame, chunks[2], bar, &snapshot, theme);
-        render_footer(frame, chunks[3], app);
+        render_pendulum(frame.buffer_mut(), chunks[1], bar, snapshot, theme);
+        render_bar_timeline(frame.buffer_mut(), chunks[2], bar, snapshot, theme);
     } else {
-        render_timeline_panel(frame, chunks[1], bar, &snapshot, theme);
-        render_footer(frame, chunks[2], app);
+        render_bar_timeline(frame.buffer_mut(), chunks[1], bar, snapshot, theme);
+    }
+}
+
+fn render_rhythm_pane(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let ctrl = app.controller();
+    let bar = ctrl.edited_bar();
+    let focused = app.focused_pane() == Pane::Rhythm;
+    let suffix = if ctrl.is_change_pending() {
+        Some("· NEXT BAR")
+    } else {
+        None
+    };
+
+    let block = pane_block(Pane::Rhythm, focused, suffix, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
     }
 
-    if app.tempo_input().is_some() {
-        render_tempo_input_modal(frame, area, app);
+    let selected = app.rhythm_field();
+    let rows = [
+        (
+            RhythmField::Meter,
+            "Meter",
+            bar.meter().to_string(),
+            Some("Enter: type"),
+        ),
+        (
+            RhythmField::Grouping,
+            "Grouping",
+            if bar.grouping().is_simple() {
+                format!("{} (simple)", bar.grouping())
+            } else {
+                bar.grouping().to_string()
+            },
+            Some("Enter: type"),
+        ),
+        (
+            RhythmField::BeatUnit,
+            "Beat Unit",
+            bar.beat_unit().to_string(),
+            None,
+        ),
+        (
+            RhythmField::Subdivision,
+            "Subdivision",
+            if bar.subdivision().count() == 1 {
+                "×1 (none)".to_owned()
+            } else {
+                format!("×{}", bar.subdivision())
+            },
+            None,
+        ),
+        (
+            RhythmField::Swing,
+            "Swing",
+            if bar.swing().is_straight() {
+                "50% (straight)".to_owned()
+            } else if bar.effective_swing().is_straight() {
+                format!("{} (needs even sub)", bar.swing())
+            } else {
+                bar.swing().to_string()
+            },
+            None,
+        ),
+    ];
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(9);
+    for (field, label, value, hint) in rows {
+        let is_sel = focused && selected == field;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let label_style = if is_sel {
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        let value_style = if is_sel {
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let mut spans = vec![
+            Span::styled(marker, label_style),
+            Span::styled(format!("{label:<12}"), label_style),
+        ];
+        if is_sel {
+            spans.push(Span::styled(
+                "◀ ",
+                Style::default().fg(theme.border_focused),
+            ));
+            spans.push(Span::styled(value, value_style));
+            spans.push(Span::styled(
+                " ▶",
+                Style::default().fg(theme.border_focused),
+            ));
+            if let Some(h) = hint
+                && inner.width >= 38
+            {
+                spans.push(Span::styled(
+                    format!(" ({h})"),
+                    Style::default().fg(theme.text_muted),
+                ));
+            }
+        } else {
+            spans.push(Span::styled(value, value_style));
+        }
+        lines.push(Line::from(spans));
     }
-    if app.show_help() {
-        render_help_modal(frame, area, theme);
+
+    // Accents interactive row (always immediate mid-Bar!).
+    let accents_sel = focused && selected == RhythmField::Accents;
+    let cursor =
+        usize::from(app.accent_cursor()).min(usize::from(bar.pulse_count().saturating_sub(1)));
+    let cursor_accent = bar.accent_at(cursor as u8);
+    let accent_header_style = if accents_sel {
+        Style::default()
+            .fg(theme.border_focused)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_muted)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if accents_sel { "▸ " } else { "  " }, accent_header_style),
+        Span::styled("Accents     ", accent_header_style),
+        Span::styled(
+            format!("P{}: {}", cursor + 1, cursor_accent.label()),
+            Style::default()
+                .fg(accent_tier_color(cursor_accent, theme))
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    // Visual per-pulse accent selector chips.
+    let mut chip_spans = vec![Span::raw("  ")];
+    let pulse_count = usize::from(bar.pulse_count());
+    let max_chips = usize::from(inner.width.saturating_sub(3)) / 2;
+    let start_pulse = if pulse_count > max_chips && cursor >= max_chips {
+        cursor + 1 - max_chips
+    } else {
+        0
+    };
+    let end_pulse = (start_pulse + max_chips).min(pulse_count);
+    for p in start_pulse..end_pulse {
+        let acc = bar.accent_at(p as u8);
+        let sym = match acc {
+            Accent::Strong => "█",
+            Accent::Medium => "▆",
+            Accent::Soft => "▃",
+            Accent::Mute => "·",
+        };
+        let is_cur = accents_sel && p == cursor;
+        let mut style = Style::default().fg(accent_tier_color(acc, theme));
+        if is_cur {
+            style = style
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::REVERSED);
+        }
+        chip_spans.push(Span::styled(sym, style));
+        chip_spans.push(Span::raw(" "));
     }
+    lines.push(Line::from(chip_spans));
+
+    if inner.height >= 9 {
+        let tip = if accents_sel {
+            "  h/l pulse · Enter/a cycle · r reset"
+        } else if ctrl.is_change_pending() {
+            "  Queued: applies on next Bar downbeat"
+        } else {
+            "  j/k field · h/l adjust · Enter edit"
+        };
+        lines.push(Line::from(Span::styled(
+            tip,
+            Style::default().fg(if ctrl.is_change_pending() && !accents_sel {
+                theme.pending
+            } else {
+                theme.text_muted
+            }),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_sound_pane(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let ctrl = app.controller();
+    let mix = ctrl.mix();
+    let focused = app.focused_pane() == Pane::Sound;
+
+    let block = pane_block(Pane::Sound, focused, None, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let selected = app.sound_field();
+    let bar_w = usize::from(inner.width.saturating_sub(21)).clamp(6, 16);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
+
+    // 1. Sound Kit selector
+    let kit_sel = focused && selected == SoundField::SoundKit;
+    let kit_count = ctrl.available_kits().len();
+    let kit_idx = ctrl
+        .available_kits()
+        .iter()
+        .position(|k| k.id.eq_ignore_ascii_case(ctrl.active_kit_id()))
+        .map(|i| i + 1)
+        .unwrap_or(1);
+    let kit_label_style = if kit_sel {
+        Style::default()
+            .fg(theme.border_focused)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_muted)
+    };
+    let mut kit_spans = vec![
+        Span::styled(if kit_sel { "▸ " } else { "  " }, kit_label_style),
+        Span::styled("Sound Kit  ", kit_label_style),
+    ];
+    if kit_sel {
+        kit_spans.push(Span::styled(
+            "◀ ",
+            Style::default().fg(theme.border_focused),
+        ));
+    }
+    kit_spans.push(Span::styled(
+        ctrl.active_kit_display_name().to_owned(),
+        Style::default().fg(theme.text).add_modifier(if kit_sel {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        }),
+    ));
+    if kit_sel {
+        kit_spans.push(Span::styled(
+            " ▶",
+            Style::default().fg(theme.border_focused),
+        ));
+    }
+    if kit_count > 0 && inner.width >= 34 {
+        kit_spans.push(Span::styled(
+            format!(" ({kit_idx}/{kit_count})"),
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+    lines.push(Line::from(kit_spans));
+
+    // 2–4. Mix volume bars (Master, Beat, Subdivision)
+    let vol_rows = [
+        (SoundField::MasterVolume, "Master", mix.master),
+        (SoundField::BeatVolume, "Beat", mix.beat),
+        (SoundField::SubdivisionVolume, "Subdiv", mix.subdivision),
+    ];
+    for (field, label, gain) in vol_rows {
+        let is_sel = focused && selected == field;
+        let pct = (gain * 100.0).round() as u16;
+        let filled = ((gain / 2.0).clamp(0.0, 1.0) * bar_w as f32).round() as usize;
+        let meter = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+        let label_style = if is_sel {
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_muted)
+        };
+        let bar_color = if ctrl.is_muted() {
+            theme.text_muted
+        } else if is_sel {
+            theme.active_beat
+        } else {
+            theme.playhead
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if is_sel { "▸ " } else { "  " }, label_style),
+            Span::styled(format!("{label:<11}"), label_style),
+            Span::styled(meter, Style::default().fg(bar_color)),
+            Span::styled(
+                format!(" {pct:>3}%"),
+                Style::default().fg(theme.text).add_modifier(if is_sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            ),
+        ]));
+    }
+
+    // 5. Audio Device & reconnect action
+    let dev_sel = focused && selected == SoundField::AudioDevice;
+    let dev_label_style = if dev_sel {
+        Style::default()
+            .fg(theme.border_focused)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_muted)
+    };
+    let (dev_status, dev_color) = if ctrl.is_disconnected() {
+        (
+            "Disconnected [Enter: Reconnect]".to_owned(),
+            theme.status_error,
+        )
+    } else {
+        match ctrl.output_mode() {
+            OutputMode::Audio { device_name, .. } => {
+                if ctrl.is_muted() {
+                    (format!("{device_name} (muted)"), theme.status_warn)
+                } else {
+                    (device_name.clone(), theme.status_ok)
+                }
+            }
+            OutputMode::VisualOnly => ("Visual only (audio off)".to_owned(), theme.status_warn),
+            OutputMode::AudioUnavailable { .. } => {
+                ("Unavailable [Enter: Retry]".to_owned(), theme.status_warn)
+            }
+        }
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if dev_sel { "▸ " } else { "  " }, dev_label_style),
+        Span::styled("Device     ", dev_label_style),
+        Span::styled(
+            dev_status,
+            Style::default().fg(dev_color).add_modifier(if dev_sel {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        ),
+    ]));
+
+    if inner.height >= 7 {
+        let tip = if dev_sel {
+            "  Enter / R: reconnect audio device"
+        } else {
+            "  j/k field · h/l adjust · R reconnect"
+        };
+        lines.push(Line::from(Span::styled(
+            tip,
+            Style::default().fg(theme.text_muted),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn accent_tier_color(accent: Accent, theme: &Theme) -> Color {
+    match accent {
+        Accent::Strong => theme.accent_strong,
+        Accent::Medium => theme.accent_medium,
+        Accent::Soft => theme.accent_soft,
+        Accent::Mute => theme.accent_mute,
+    }
+}
+
+fn describe_bar_short(bar: &Bar) -> String {
+    let mut out = bar.meter().to_string();
+    if !bar.grouping().is_simple() {
+        out.push_str(&format!(" [{}]", bar.grouping()));
+    }
+    if bar.subdivision().count() > 1 {
+        out.push_str(&format!(" ×{}", bar.subdivision()));
+    }
+    if !bar.effective_swing().is_straight() {
+        out.push_str(&format!(" {}", bar.effective_swing()));
+    }
+    out
 }
 
 fn render_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -112,22 +613,11 @@ fn render_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(widget, centered);
 }
 
-fn takt_header_block(theme: &Theme) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border_focused))
-        .title(Span::styled(
-            " takt ",
-            Style::default()
-                .fg(theme.border_focused)
-                .add_modifier(Modifier::BOLD),
-        ))
-}
-
 fn append_rhythm_meta(
     spans: &mut Vec<Span<'static>>,
     bar: &Bar,
     snapshot: &PlaybackSnapshot,
+    pending_change: bool,
     compact: bool,
     theme: &Theme,
 ) {
@@ -171,7 +661,7 @@ fn append_rhythm_meta(
             Style::default().fg(theme.text_muted),
         ));
     }
-    if snapshot.change_pending {
+    if pending_change {
         spans.push(Span::styled(
             "  [NEXT BAR]",
             Style::default()
@@ -186,11 +676,7 @@ fn render_big_header(frame: &mut Frame, area: Rect, app: &App, snapshot: &Playba
     let ctrl = app.controller();
     let bar = ctrl.bar();
 
-    let block = takt_header_block(theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.height < BIG_FONT_HEIGHT || inner.width < 20 {
+    if area.height < BIG_FONT_HEIGHT || area.width < 20 {
         return;
     }
 
@@ -211,24 +697,23 @@ fn render_big_header(frame: &mut Frame, area: Rect, app: &App, snapshot: &Playba
         .add_modifier(Modifier::BOLD);
 
     let buf = frame.buffer_mut();
-    let left_x = inner.x.saturating_add(1);
-    render_big_text(buf, inner, left_x, inner.y, &tempo_str, tempo_style);
+    let left_x = area.x.saturating_add(1);
+    render_big_text(buf, area, left_x, area.y, &tempo_str, tempo_style);
 
-    // Draw Meter digits right-aligned when space permits.
     let label_x = left_x.saturating_add(tempo_w).saturating_add(2);
-    let right_x = inner
+    let right_x = area
         .x
-        .saturating_add(inner.width)
+        .saturating_add(area.width)
         .saturating_sub(meter_w)
         .saturating_sub(1);
 
-    if right_x > label_x.saturating_add(2) {
-        render_big_text(buf, inner, right_x, inner.y, &meter_str, meter_style);
+    if right_x > label_x.saturating_add(1) {
+        render_big_text(buf, area, right_x, area.y, &meter_str, meter_style);
     }
 
-    // Metadata strip along the bottom row inside the header block.
-    let meta_y = inner.y.saturating_add(BIG_FONT_HEIGHT);
-    if meta_y < inner.y.saturating_add(inner.height) {
+    // Metadata strip below the big digits.
+    let meta_y = area.y.saturating_add(BIG_FONT_HEIGHT).saturating_add(1);
+    if meta_y < area.y.saturating_add(area.height) {
         let mut spans = vec![
             Span::raw(" "),
             state_badge(app, snapshot),
@@ -238,13 +723,15 @@ fn render_big_header(frame: &mut Frame, area: Rect, app: &App, snapshot: &Playba
                 Style::default().fg(theme.text),
             ),
         ];
-        append_rhythm_meta(&mut spans, bar, snapshot, false, theme);
-        let meta_rect = Rect {
-            x: inner.x,
-            y: meta_y,
-            width: inner.width,
-            height: 1,
-        };
+        append_rhythm_meta(
+            &mut spans,
+            bar,
+            snapshot,
+            ctrl.is_change_pending(),
+            false,
+            theme,
+        );
+        let meta_rect = Rect::new(area.x, meta_y, area.width, 1);
         frame.render_widget(Paragraph::new(Line::from(spans)), meta_rect);
     }
 }
@@ -279,14 +766,16 @@ fn render_compact_header(frame: &mut Frame, area: Rect, app: &App, snapshot: &Pl
         ),
     ];
 
-    append_rhythm_meta(&mut spans, bar, snapshot, true, theme);
+    append_rhythm_meta(
+        &mut spans,
+        bar,
+        snapshot,
+        ctrl.is_change_pending(),
+        true,
+        theme,
+    );
 
-    if area.height >= 3 {
-        let widget = Paragraph::new(Line::from(spans)).block(takt_header_block(theme));
-        frame.render_widget(widget, area);
-    } else {
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn state_badge(app: &App, snapshot: &PlaybackSnapshot) -> Span<'static> {
@@ -315,51 +804,6 @@ fn state_badge(app: &App, snapshot: &PlaybackSnapshot) -> Span<'static> {
                 .add_modifier(Modifier::BOLD),
         )
     }
-}
-
-fn render_pendulum_panel(
-    frame: &mut Frame,
-    area: Rect,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Span::styled(
-            " Pendulum ",
-            Style::default().fg(theme.text_muted),
-        ));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    render_pendulum(frame.buffer_mut(), inner, bar, snapshot, theme);
-}
-
-fn render_timeline_panel(
-    frame: &mut Frame,
-    area: Rect,
-    bar: &Bar,
-    snapshot: &PlaybackSnapshot,
-    theme: &Theme,
-) {
-    let title = if snapshot.playing {
-        format!(
-            " Bar {} · Pulse {}/{} ",
-            snapshot.bar_index + 1,
-            snapshot.pulse_index + 1,
-            bar.pulse_count()
-        )
-    } else {
-        format!(" Bar · {} ", bar.meter())
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Span::styled(title, Style::default().fg(theme.text_muted)));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    render_bar_timeline(frame.buffer_mut(), inner, bar, snapshot, theme);
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
@@ -434,12 +878,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
-    let hints = if area.width >= 76 {
-        "Space Play/Stop  j/k ±1  J/K ±5  [/] ±0.1  b BPM  t Tap  m Mute  P Arc  ? Help  q Quit"
-    } else if area.width >= 52 {
-        "Space Play  j/k ±1  b BPM  t Tap  m Mute  ? Help  q Quit"
+    let hints = if area.width >= 78 {
+        "Space Play  1/2/4/Tab Panes  j/k Nav/BPM  h/l Edit  b BPM  t Tap  m Mute  P Arc  ? Help  q Quit"
+    } else if area.width >= 54 {
+        "Space Play  1/2/4 Panes  b BPM  t Tap  m Mute  ? Help  q Quit"
     } else {
-        "Space Play  j/k BPM  t Tap  ? Help  q Quit"
+        "Space Play  1/2/4 Panes  t Tap  ? Help  q"
     };
 
     if area.height >= 2 {
@@ -453,12 +897,33 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn render_tempo_input_modal(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(input) = app.tempo_input() else {
+fn render_text_input_modal(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(input) = app.text_input() else {
         return;
     };
     let theme = app.theme();
-    let modal_w = area.width.saturating_sub(4).clamp(30, 48);
+    let ctrl = app.controller();
+
+    let (title, placeholder) = match input.kind {
+        InputKind::Tempo => (
+            " Enter Tempo (20.0–400.0 BPM) ",
+            format!("{} (type new BPM)", ctrl.tempo()),
+        ),
+        InputKind::Meter => (
+            " Enter Meter (e.g. 4/4, 7/8, 13/16) ",
+            format!("{} (type NUMERATOR/DENOMINATOR)", ctrl.edited_bar().meter()),
+        ),
+        InputKind::Grouping => (
+            " Enter Grouping (e.g. 2+2+3) ",
+            format!(
+                "{} (must sum to {})",
+                ctrl.edited_bar().grouping(),
+                ctrl.edited_bar().pulse_count()
+            ),
+        ),
+    };
+
+    let modal_w = area.width.saturating_sub(4).clamp(32, 50);
     let modal_h = if input.error.is_some() { 6 } else { 5 };
     let modal = centered_rect(area, modal_w, modal_h);
 
@@ -467,7 +932,7 @@ fn render_tempo_input_modal(frame: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border_focused))
         .title(Span::styled(
-            " Enter Tempo (20.0–400.0 BPM) ",
+            title,
             Style::default()
                 .fg(theme.border_focused)
                 .add_modifier(Modifier::BOLD),
@@ -476,10 +941,7 @@ fn render_tempo_input_modal(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, modal);
 
     let display = if input.buffer.is_empty() {
-        Span::styled(
-            format!("{} (type new BPM)", app.controller().tempo()),
-            Style::default().fg(theme.text_muted),
-        )
+        Span::styled(placeholder, Style::default().fg(theme.text_muted))
     } else {
         Span::styled(
             format!("{}█", input.buffer),
@@ -504,16 +966,16 @@ fn render_tempo_input_modal(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let compact = area.height < 16 || area.width < 60;
+    let compact = area.height < 18 || area.width < 62;
     let modal_w = if compact {
         area.width.saturating_sub(2).clamp(36, 54)
     } else {
-        area.width.saturating_sub(4).clamp(36, 62)
+        area.width.saturating_sub(4).clamp(36, 66)
     };
     let modal_h = if compact {
         area.height.min(10)
     } else {
-        area.height.saturating_sub(2).clamp(12, 16)
+        area.height.saturating_sub(2).clamp(14, 18)
     };
     let modal = centered_rect(area, modal_w, modal_h);
 
@@ -538,11 +1000,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
     let lines: Vec<Line<'static>> = if compact {
         let rows = [
             ("Space", "Play / Stop"),
-            ("k/j ↑/↓", "Tempo ±1   K/J ±5"),
-            ("]/[ +/-", "Fine ±0.1 (Alt+j/k)"),
-            ("b", "Enter Tempo (20-400)"),
+            ("1/2/4", "Focus panes (Tab / C-hjkl)"),
+            ("k/j h/l", "BPM/Nav · Adjust · Enter edit"),
+            ("K/J [/]", "Tempo ±5 / ±0.1 · b exact BPM"),
             ("t", "Tap Tempo (2.5s reset)"),
-            ("m / P", "Mute audio / Pendulum"),
+            ("m / P", "Mute audio / Pendulum arc"),
             ("? / q", "Help / Quit (Ctrl-C)"),
         ];
         let mut out: Vec<Line<'static>> = rows
@@ -562,21 +1024,21 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
     } else {
         let rows = [
             ("Space", "Play / Stop"),
-            ("k / ↑   j / ↓", "Tempo +1 / -1 BPM"),
-            ("K / S-↑ J / S-↓", "Tempo +5 / -5 BPM"),
-            ("] / +   [ / -", "Tempo +0.1 / -0.1 BPM (also Alt+j/k)"),
-            ("b", "Enter exact Tempo (20.0–400.0)"),
-            ("t", "Tap Tempo (rolling average, 2.5s reset)"),
-            ("m", "Mute / unmute audio (visuals keep running)"),
-            ("P", "Toggle Braille pendulum arc"),
-            ("?", "Toggle this help overlay"),
-            ("q / Ctrl-C", "Quit and restore terminal"),
+            ("1 / 2 / 4", "Focus Metronome / Rhythm / Sound pane"),
+            ("Tab / C-hjkl", "Cycle or move between panes"),
+            ("k/↑   j/↓", "Tempo ±1 BPM (Pane 1) or select row (2/4)"),
+            ("h/←   l/→", "Adjust field / select Accent pulse (2/4)"),
+            ("Enter / a / r", "Edit Meter/Grouping · cycle/reset Accents"),
+            ("K/J   [/]", "Tempo ±5 / ±0.1 BPM (global)"),
+            ("b / t", "Enter exact Tempo / Tap Tempo (2.5s reset)"),
+            ("m / R", "Mute audio / Reconnect audio device (Pane 4)"),
+            ("P / ? / q", "Pendulum arc / Help / Quit (Ctrl-C)"),
         ];
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
             .map(|(keys, desc)| {
                 Line::from(vec![
-                    Span::styled(format!(" {:<16}", keys), key_style),
+                    Span::styled(format!(" {:<15}", keys), key_style),
                     Span::styled(desc, text_style),
                 ])
             })
@@ -633,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_full_layout_with_pendulum_timeline_and_visual_only_indicator() {
+    fn renders_rehearsal_view_with_numbered_panes_and_pending_indicator() {
         let bar = Bar::new("7/8".parse().unwrap())
             .with_grouping("2+2+3".parse().unwrap())
             .unwrap()
@@ -644,11 +1106,17 @@ mod tests {
         app.controller_mut().start();
         app.tick(Duration::from_millis(300));
 
-        let screen = render_to_string(&app, 90, 28);
-        assert!(screen.contains("takt"));
-        assert!(screen.contains("Pendulum"));
+        // Queue a Meter change mid-Bar while playing so NEXT BAR appears.
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+
+        let screen = render_to_string(&app, 110, 30);
+        assert!(screen.contains("[1] Metronome"));
+        assert!(screen.contains("[2] Rhythm & Accents"));
+        assert!(screen.contains("[4] Sound Kit & Mix"));
+        assert!(screen.contains("NEXT BAR"));
         assert!(screen.contains("PLAYING"));
-        assert!(screen.contains("Grouping 2+2+3"));
+        assert!(screen.contains("Woodblock"));
         assert!(screen.contains("Visual only"));
     }
 
@@ -668,6 +1136,12 @@ mod tests {
         assert!(!compact.contains("Terminal too small"));
         assert!(compact.contains("120.0 BPM"));
         assert!(compact.contains("Audio unavailable"));
+
+        // Focusing Pane 2 at 40x12 renders Rhythm controls cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let rhythm_compact = render_to_string(&app, 40, 12);
+        assert!(rhythm_compact.contains("Meter"));
+        assert!(rhythm_compact.contains("Accents"));
 
         // Below 40x12 shows clear resize notice.
         let tiny_w = render_to_string(&app, 39, 12);

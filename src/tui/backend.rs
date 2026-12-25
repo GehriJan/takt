@@ -1,7 +1,10 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::audio::{AudioEngine, AudioError, AudioStatus, EngineConfig};
-use crate::domain::{Bar, PlaybackSnapshot, Tempo, VisualClock};
+use crate::audio::{
+    AudioEngine, AudioError, AudioStatus, BuiltinKit, EngineConfig, KitInfo, MixVolumes, list_kits,
+};
+use crate::domain::{Accent, Bar, PlaybackSnapshot, Tempo, VisualClock};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -18,6 +21,13 @@ pub enum OutputMode {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingBarChange {
+    bar: Bar,
+    queued_bar_index: u64,
+    seen_pending: bool,
+}
+
 enum Driver {
     Audio {
         engine: Box<AudioEngine>,
@@ -28,13 +38,23 @@ enum Driver {
 
 /// Unified playback controller backing the TUI with either the real-time [`AudioEngine`]
 /// or the monotonic [`VisualClock`] fallback.
+///
+/// Tracks `active_bar` (currently sounding) separately from `pending` (queued for the next
+/// Bar boundary while playing) so UI visuals and Rhythm edits stay consistent with the
+/// scheduler's mid-Bar edit semantics.
 pub struct PlaybackController {
     driver: Driver,
     mode: OutputMode,
     tempo: Tempo,
-    bar: Bar,
+    active_bar: Bar,
+    pending: Option<PendingBarChange>,
     playing: bool,
     muted: bool,
+    mix: MixVolumes,
+    kit_id: String,
+    available_kits: Vec<KitInfo>,
+    device_query: Option<String>,
+    config_dir: Option<PathBuf>,
 }
 
 impl PlaybackController {
@@ -46,43 +66,89 @@ impl PlaybackController {
     pub fn open(cfg: EngineConfig, visual_only: bool) -> Result<Self, AudioError> {
         let tempo = cfg.tempo;
         let bar = cfg.bar;
+        let mix = cfg.mix.clamped();
+        let kit_id = cfg.kit_name.clone();
+        let device_query = cfg.device_name.clone();
+        let config_dir = cfg.config_dir.clone();
+        let available_kits = list_kits(config_dir.as_deref());
 
         if visual_only {
-            return Ok(Self::visual_only(tempo, bar, None));
+            return Ok(Self::visual_with_meta(
+                tempo,
+                bar,
+                mix,
+                kit_id,
+                available_kits,
+                device_query,
+                config_dir,
+                None,
+            ));
         }
 
         match AudioEngine::open(cfg) {
-            Ok(engine) => Ok(Self::from_audio(engine, tempo, bar)),
+            Ok(engine) => Ok(Self {
+                mode: OutputMode::Audio {
+                    device_name: engine.active_device_name().to_owned(),
+                    kit_name: engine.active_kit().display_name().to_owned(),
+                },
+                kit_id: engine.active_kit().id().to_owned(),
+                driver: Driver::Audio {
+                    engine: Box::new(engine),
+                    reconnect_elapsed: RECONNECT_INTERVAL,
+                },
+                tempo,
+                active_bar: bar,
+                pending: None,
+                playing: false,
+                muted: false,
+                mix,
+                available_kits,
+                device_query,
+                config_dir,
+            }),
             Err(
                 err @ (AudioError::Kit(_)
                 | AudioError::DeviceNotFound { .. }
                 | AudioError::AmbiguousDevice { .. }),
             ) => Err(err),
-            Err(err) => Ok(Self::visual_only(tempo, bar, Some(err.to_string()))),
-        }
-    }
-
-    /// Creates a controller driven by a live [`AudioEngine`].
-    pub fn from_audio(engine: AudioEngine, tempo: Tempo, bar: Bar) -> Self {
-        let mode = OutputMode::Audio {
-            device_name: engine.active_device_name().to_owned(),
-            kit_name: engine.active_kit().display_name().to_owned(),
-        };
-        Self {
-            driver: Driver::Audio {
-                engine: Box::new(engine),
-                reconnect_elapsed: RECONNECT_INTERVAL,
-            },
-            mode,
-            tempo,
-            bar,
-            playing: false,
-            muted: false,
+            Err(err) => Ok(Self::visual_with_meta(
+                tempo,
+                bar,
+                mix,
+                kit_id,
+                available_kits,
+                device_query,
+                config_dir,
+                Some(err.to_string()),
+            )),
         }
     }
 
     /// Creates a monotonic-clock visual-only controller (zero audio hardware required).
     pub fn visual_only(tempo: Tempo, bar: Bar, unavailable_reason: Option<String>) -> Self {
+        Self::visual_with_meta(
+            tempo,
+            bar,
+            MixVolumes::default(),
+            BuiltinKit::default().id().to_owned(),
+            list_kits(None),
+            None,
+            None,
+            unavailable_reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visual_with_meta(
+        tempo: Tempo,
+        bar: Bar,
+        mix: MixVolumes,
+        kit_id: String,
+        available_kits: Vec<KitInfo>,
+        device_query: Option<String>,
+        config_dir: Option<PathBuf>,
+        unavailable_reason: Option<String>,
+    ) -> Self {
         let mode = match unavailable_reason {
             Some(reason) => OutputMode::AudioUnavailable { reason },
             None => OutputMode::VisualOnly,
@@ -91,13 +157,20 @@ impl PlaybackController {
             driver: Driver::Visual(Box::new(VisualClock::new(tempo, bar))),
             mode,
             tempo,
-            bar,
+            active_bar: bar,
+            pending: None,
             playing: false,
             muted: false,
+            mix: mix.clamped(),
+            kit_id,
+            available_kits,
+            device_query,
+            config_dir,
         }
     }
 
-    /// Advances the visual clock or polls audio disconnect recovery by `elapsed`.
+    /// Advances the visual clock or polls audio disconnect recovery, and reconciles any
+    /// queued next-Bar change once the Bar boundary has been crossed.
     pub fn tick(&mut self, elapsed: Duration) {
         match &mut self.driver {
             Driver::Visual(clock) => clock.advance_by(elapsed),
@@ -121,9 +194,35 @@ impl PlaybackController {
                 }
             }
         }
+
+        self.reconcile_pending();
+    }
+
+    fn reconcile_pending(&mut self) {
+        let Some(mut pending) = self.pending else {
+            return;
+        };
+        if !self.playing {
+            self.active_bar = pending.bar;
+            self.pending = None;
+            return;
+        }
+        let snap = self.snapshot();
+        if snap.change_pending {
+            pending.seen_pending = true;
+            self.pending = Some(pending);
+            return;
+        }
+        if pending.seen_pending || snap.bar_index > pending.queued_bar_index {
+            self.active_bar = pending.bar;
+            self.pending = None;
+        }
     }
 
     pub fn start(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.active_bar = pending.bar;
+        }
         self.playing = true;
         match &mut self.driver {
             Driver::Audio { engine, .. } => {
@@ -135,6 +234,9 @@ impl PlaybackController {
 
     pub fn stop(&mut self) {
         self.playing = false;
+        if let Some(pending) = self.pending.take() {
+            self.active_bar = pending.bar;
+        }
         match &mut self.driver {
             Driver::Audio { engine, .. } => {
                 engine.stop();
@@ -172,6 +274,195 @@ impl PlaybackController {
         self.set_muted(!self.muted);
     }
 
+    /// Updates a single pulse's [`Accent`] immediately when no structural Bar change is pending.
+    ///
+    /// If a structural Bar change is pending for the next Bar boundary, updates the pending
+    /// Bar (and also applies immediately when both Bars share the same pulse count).
+    pub fn set_accent(&mut self, pulse_index: u8, accent: Accent) {
+        if let Some(mut pending) = self.pending {
+            pending.bar.set_accent(pulse_index, accent);
+            let same_len = pending.bar.pulse_count() == self.active_bar.pulse_count();
+            if same_len {
+                self.active_bar.set_accent(pulse_index, accent);
+            }
+            self.pending = Some(pending);
+            match &mut self.driver {
+                Driver::Audio { engine, .. } => {
+                    if same_len {
+                        engine.set_accent(pulse_index, accent);
+                    }
+                    engine.change_bar(pending.bar, None);
+                }
+                Driver::Visual(clock) => {
+                    if same_len {
+                        clock.set_accent(pulse_index, accent);
+                    }
+                    clock.change_bar(pending.bar, None);
+                }
+            }
+            return;
+        }
+
+        self.active_bar.set_accent(pulse_index, accent);
+        match &mut self.driver {
+            Driver::Audio { engine, .. } => {
+                engine.set_accent(pulse_index, accent);
+            }
+            Driver::Visual(clock) => clock.set_accent(pulse_index, accent),
+        }
+    }
+
+    /// Applies a structural [`Bar`] edit: immediate when stopped, queued for the next Bar
+    /// boundary while playing (last write wins).
+    pub fn change_bar(&mut self, bar: Bar) {
+        if !self.playing {
+            self.active_bar = bar;
+            self.pending = None;
+        } else {
+            let queued_bar_index = self.snapshot().bar_index;
+            self.pending = Some(PendingBarChange {
+                bar,
+                queued_bar_index,
+                seen_pending: false,
+            });
+        }
+
+        match &mut self.driver {
+            Driver::Audio { engine, .. } => {
+                engine.change_bar(bar, None);
+            }
+            Driver::Visual(clock) => {
+                clock.change_bar(bar, None);
+                if let Some(pending) = &mut self.pending {
+                    pending.seen_pending = clock.snapshot().change_pending;
+                }
+            }
+        }
+    }
+
+    /// Switches the active **Sound Kit** live (built-in or custom).
+    pub fn select_kit(&mut self, kit_id: &str) -> Result<(), String> {
+        match &mut self.driver {
+            Driver::Audio { engine, .. } => {
+                engine
+                    .load_and_set_kit(kit_id)
+                    .map_err(|err| err.to_string())?;
+                self.kit_id = engine.active_kit().id().to_owned();
+                self.mode = OutputMode::Audio {
+                    device_name: engine.active_device_name().to_owned(),
+                    kit_name: engine.active_kit().display_name().to_owned(),
+                };
+                Ok(())
+            }
+            Driver::Visual(_) => {
+                if let Some(info) = self
+                    .available_kits
+                    .iter()
+                    .find(|k| k.id.eq_ignore_ascii_case(kit_id))
+                {
+                    self.kit_id = info.id.clone();
+                    Ok(())
+                } else {
+                    Err(format!("unknown sound kit '{kit_id}'"))
+                }
+            }
+        }
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) discovered **Sound Kit**.
+    pub fn cycle_kit(&mut self, delta: isize) -> Result<String, String> {
+        if self.available_kits.is_empty() {
+            return Err("no sound kits available".to_owned());
+        }
+        let len = self.available_kits.len() as isize;
+        let current = self
+            .available_kits
+            .iter()
+            .position(|k| k.id.eq_ignore_ascii_case(&self.kit_id))
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        let next_id = self.available_kits[next].id.clone();
+        let next_name = self.available_kits[next].display_name.clone();
+        self.select_kit(&next_id)?;
+        Ok(next_name)
+    }
+
+    pub fn set_master_gain(&mut self, gain: f32) {
+        self.mix.master = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        if let Driver::Audio { engine, .. } = &mut self.driver {
+            engine.set_master_gain(self.mix.master);
+        }
+    }
+
+    pub fn set_beat_gain(&mut self, gain: f32) {
+        self.mix.beat = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        if let Driver::Audio { engine, .. } = &mut self.driver {
+            engine.set_beat_gain(self.mix.beat);
+        }
+    }
+
+    pub fn set_subdivision_gain(&mut self, gain: f32) {
+        self.mix.subdivision = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        if let Driver::Audio { engine, .. } = &mut self.driver {
+            engine.set_subdivision_gain(self.mix.subdivision);
+        }
+    }
+
+    /// Manually triggers an audio output reconnect (or attempts to attach an audio device
+    /// when currently running in automatic `AudioUnavailable` fallback).
+    pub fn manual_reconnect(&mut self) -> Result<String, String> {
+        match &mut self.driver {
+            Driver::Audio {
+                engine,
+                reconnect_elapsed,
+            } => {
+                *reconnect_elapsed = Duration::ZERO;
+                engine.reconnect().map_err(|err| err.to_string())?;
+                let device = engine.active_device_name().to_owned();
+                let kit = engine.active_kit().display_name().to_owned();
+                self.mode = OutputMode::Audio {
+                    device_name: device.clone(),
+                    kit_name: kit,
+                };
+                Ok(format!("Connected to {device}"))
+            }
+            Driver::Visual(_) => match &self.mode {
+                OutputMode::VisualOnly => Err("Audio disabled (--visual-only)".to_owned()),
+                OutputMode::AudioUnavailable { .. } => {
+                    let cfg = EngineConfig {
+                        device_name: self.device_query.clone(),
+                        kit_name: self.kit_id.clone(),
+                        config_dir: self.config_dir.clone(),
+                        tempo: self.tempo,
+                        bar: *self.edited_bar(),
+                        mix: self.mix,
+                    };
+                    let mut engine = AudioEngine::open(cfg).map_err(|err| err.to_string())?;
+                    if self.muted {
+                        engine.set_muted(true);
+                    }
+                    if self.playing {
+                        engine.start();
+                    }
+                    let device = engine.active_device_name().to_owned();
+                    let kit = engine.active_kit().display_name().to_owned();
+                    self.active_bar = *self.edited_bar();
+                    self.pending = None;
+                    self.mode = OutputMode::Audio {
+                        device_name: device.clone(),
+                        kit_name: kit,
+                    };
+                    self.driver = Driver::Audio {
+                        engine: Box::new(engine),
+                        reconnect_elapsed: RECONNECT_INTERVAL,
+                    };
+                    Ok(format!("Connected to {device}"))
+                }
+                OutputMode::Audio { .. } => Ok("Audio connected".to_owned()),
+            },
+        }
+    }
+
     pub fn snapshot(&self) -> PlaybackSnapshot {
         match &self.driver {
             Driver::Audio { engine, .. } => engine.snapshot(),
@@ -183,8 +474,26 @@ impl PlaybackController {
         self.tempo
     }
 
+    /// The [`Bar`] currently sounding (matches the active playback phase).
     pub const fn bar(&self) -> &Bar {
-        &self.bar
+        &self.active_bar
+    }
+
+    /// The [`Bar`] being edited: the pending next-Bar structure if one is queued, otherwise active.
+    pub fn edited_bar(&self) -> &Bar {
+        self.pending
+            .as_ref()
+            .map(|p| &p.bar)
+            .unwrap_or(&self.active_bar)
+    }
+
+    /// Returns the queued next-Bar structure if a structural change is waiting for the downbeat.
+    pub fn pending_bar(&self) -> Option<&Bar> {
+        self.pending.as_ref().map(|p| &p.bar)
+    }
+
+    pub fn is_change_pending(&self) -> bool {
+        self.pending.is_some() || self.snapshot().change_pending
     }
 
     pub const fn is_playing(&self) -> bool {
@@ -193,6 +502,29 @@ impl PlaybackController {
 
     pub const fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    pub const fn mix(&self) -> MixVolumes {
+        self.mix
+    }
+
+    pub fn active_kit_id(&self) -> &str {
+        &self.kit_id
+    }
+
+    pub fn active_kit_display_name(&self) -> &str {
+        if let OutputMode::Audio { kit_name, .. } = &self.mode {
+            return kit_name;
+        }
+        self.available_kits
+            .iter()
+            .find(|k| k.id.eq_ignore_ascii_case(&self.kit_id))
+            .map(|k| k.display_name.as_str())
+            .unwrap_or(&self.kit_id)
+    }
+
+    pub fn available_kits(&self) -> &[KitInfo] {
+        &self.available_kits
     }
 
     pub const fn output_mode(&self) -> &OutputMode {
@@ -204,5 +536,65 @@ impl PlaybackController {
             Driver::Audio { engine, .. } => engine.status() == AudioStatus::Disconnected,
             Driver::Visual(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_change_while_playing_queues_pending_until_boundary_then_promotes() {
+        // 120 BPM in 4/4 -> 2000 ms per Bar.
+        let mut ctrl = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        ctrl.start();
+        ctrl.tick(Duration::from_millis(500));
+
+        // Queue 7/8 mid-Bar; active bar stays 4/4 while edited_bar reflects 7/8.
+        let seven_eight = Bar::new("7/8".parse().unwrap());
+        ctrl.change_bar(seven_eight);
+        assert!(ctrl.is_change_pending());
+        assert_eq!(ctrl.bar().meter().to_string(), "4/4");
+        assert_eq!(ctrl.edited_bar().meter().to_string(), "7/8");
+
+        // Second structural edit replaces the first (last write wins).
+        let five_four = Bar::new("5/4".parse().unwrap());
+        ctrl.change_bar(five_four);
+        assert_eq!(ctrl.edited_bar().meter().to_string(), "5/4");
+        assert_eq!(ctrl.bar().meter().to_string(), "4/4");
+
+        // Cross the 4/4 Bar boundary at 2000 ms.
+        ctrl.tick(Duration::from_millis(1_600));
+        assert!(!ctrl.is_change_pending());
+        assert_eq!(ctrl.bar().meter().to_string(), "5/4");
+        assert_eq!(ctrl.pending_bar(), None);
+    }
+
+    #[test]
+    fn accent_toggle_applies_immediately_mid_bar_without_queuing() {
+        let mut ctrl = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        ctrl.start();
+        ctrl.tick(Duration::from_millis(200));
+
+        ctrl.set_accent(2, Accent::Mute);
+        assert!(!ctrl.is_change_pending());
+        assert_eq!(ctrl.bar().accent_at(2), Accent::Mute);
+    }
+
+    #[test]
+    fn kit_cycling_and_mix_volume_clamping_work_in_visual_mode() {
+        let mut ctrl = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        assert_eq!(ctrl.active_kit_id(), "woodblock");
+
+        let next = ctrl.cycle_kit(1).unwrap();
+        assert_eq!(next, "Mechanical");
+        assert_eq!(ctrl.active_kit_id(), "mechanical");
+
+        ctrl.set_master_gain(2.5);
+        ctrl.set_beat_gain(-0.2);
+        ctrl.set_subdivision_gain(0.65);
+        assert_eq!(ctrl.mix().master, MixVolumes::MAX_GAIN);
+        assert_eq!(ctrl.mix().beat, MixVolumes::MIN_GAIN);
+        assert!((ctrl.mix().subdivision - 0.65).abs() < 1e-6);
     }
 }

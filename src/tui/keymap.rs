@@ -16,6 +16,15 @@ pub enum Action {
     TapTempo,
     ToggleMute,
     TogglePendulum,
+    FocusMetronome,
+    FocusRhythm,
+    FocusSound,
+    NextPane,
+    PrevPane,
+    PaneLeft,
+    PaneDown,
+    PaneUp,
+    PaneRight,
     ToggleHelp,
     Quit,
 }
@@ -40,9 +49,10 @@ impl KeyBinding {
     ///
     /// Printable characters ignore the `SHIFT` modifier bit because terminals vary on
     /// whether shifted characters like `'K'`, `'?'`, or `'+'` report `KeyModifiers::SHIFT`.
+    /// `BackTab` also strips `SHIFT` for consistency across terminals.
     pub fn from_event(event: KeyEvent) -> Self {
         let mut modifiers = event.modifiers;
-        if let KeyCode::Char(_) = event.code {
+        if matches!(event.code, KeyCode::Char(_) | KeyCode::BackTab) {
             modifiers.remove(KeyModifiers::SHIFT);
         }
         Self {
@@ -80,7 +90,7 @@ impl Default for Keymap {
         bindings.insert(KeyBinding::char('m'), Action::ToggleMute);
         bindings.insert(KeyBinding::char('t'), Action::TapTempo);
 
-        // Tempo ±1 BPM
+        // Tempo ±1 BPM (also local j/k navigation in secondary panes)
         bindings.insert(KeyBinding::char('k'), Action::TempoUp);
         bindings.insert(KeyBinding::char('j'), Action::TempoDown);
         bindings.insert(
@@ -130,6 +140,35 @@ impl Default for Keymap {
         // Direct Tempo entry
         bindings.insert(KeyBinding::char('b'), Action::EnterTempo);
 
+        // Rehearsal View numbered panes & Vim directional pane movement
+        bindings.insert(KeyBinding::char('1'), Action::FocusMetronome);
+        bindings.insert(KeyBinding::char('2'), Action::FocusRhythm);
+        bindings.insert(KeyBinding::char('4'), Action::FocusSound);
+        bindings.insert(
+            KeyBinding::new(KeyCode::Tab, KeyModifiers::NONE),
+            Action::NextPane,
+        );
+        bindings.insert(
+            KeyBinding::new(KeyCode::BackTab, KeyModifiers::NONE),
+            Action::PrevPane,
+        );
+        bindings.insert(
+            KeyBinding::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+            Action::PaneLeft,
+        );
+        bindings.insert(
+            KeyBinding::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            Action::PaneDown,
+        );
+        bindings.insert(
+            KeyBinding::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            Action::PaneUp,
+        );
+        bindings.insert(
+            KeyBinding::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            Action::PaneRight,
+        );
+
         // Visual & overlays
         bindings.insert(KeyBinding::char('P'), Action::TogglePendulum);
         bindings.insert(KeyBinding::char('?'), Action::ToggleHelp);
@@ -154,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn default_keymap_resolves_core_transport_and_tempo_keys() {
+    fn default_keymap_resolves_core_transport_tempo_and_pane_keys() {
         let km = Keymap::default();
         assert_eq!(
             km.resolve(key(KeyCode::Char(' '), KeyModifiers::NONE)),
@@ -187,6 +226,30 @@ mod tests {
         assert_eq!(
             km.resolve(key(KeyCode::Char('['), KeyModifiers::NONE)),
             Some(Action::TempoDownFine)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::Char('1'), KeyModifiers::NONE)),
+            Some(Action::FocusMetronome)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::Char('2'), KeyModifiers::NONE)),
+            Some(Action::FocusRhythm)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::Char('4'), KeyModifiers::NONE)),
+            Some(Action::FocusSound)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(Action::NextPane)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Some(Action::PrevPane)
+        );
+        assert_eq!(
+            km.resolve(key(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+            Some(Action::PaneLeft)
         );
         assert_eq!(
             km.resolve(key(KeyCode::Char('?'), KeyModifiers::SHIFT)),
