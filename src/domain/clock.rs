@@ -16,10 +16,10 @@ pub struct VisualClock {
 }
 
 impl VisualClock {
-    /// Virtual sample rate: 1,000,000 ticks per second (1 microsecond per tick).
+    /// Virtual sample rate: 1,000,000 samples per second (1 microsecond per sample).
     pub const VIRTUAL_SAMPLE_RATE: u32 = 1_000_000;
-    const NS_PER_TICK: u128 = 1_000;
-    const MAX_CHUNK_TICKS: usize = 1_000_000;
+    const NS_PER_SAMPLE: u128 = 1_000;
+    const MAX_CHUNK_SAMPLES: usize = 1_000_000;
 
     pub fn new(tempo: Tempo, bar: Bar) -> Self {
         Self {
@@ -52,13 +52,13 @@ impl VisualClock {
     /// for zero cumulative drift.
     pub fn advance_by(&mut self, elapsed: Duration) {
         let total_ns = elapsed.as_nanos() + u128::from(self.remainder_ns);
-        let mut ticks = total_ns / Self::NS_PER_TICK;
-        self.remainder_ns = (total_ns % Self::NS_PER_TICK) as u64;
+        let mut samples = total_ns / Self::NS_PER_SAMPLE;
+        self.remainder_ns = (total_ns % Self::NS_PER_SAMPLE) as u64;
 
-        while ticks > 0 {
-            let chunk = ticks.min(Self::MAX_CHUNK_TICKS as u128) as usize;
+        while samples > 0 {
+            let chunk = samples.min(Self::MAX_CHUNK_SAMPLES as u128) as usize;
             self.scheduler.advance_block(chunk, |_| {});
-            ticks -= chunk as u128;
+            samples -= chunk as u128;
         }
     }
 

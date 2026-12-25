@@ -158,8 +158,12 @@ impl Scheduler {
         }
         let bars_elapsed =
             (self.current_sample as f64 - self.anchor_sample) / self.samples_per_bar();
+        let whole_bars = (bars_elapsed.floor().max(0.0) as u64)
+            .min(self.next_bar_index.saturating_sub(self.anchor_bar_index));
+        self.anchor_bar_index += whole_bars;
+        let rem_bars = bars_elapsed - whole_bars as f64;
         self.tempo = new_tempo;
-        self.anchor_sample = self.current_sample as f64 - bars_elapsed * self.samples_per_bar();
+        self.anchor_sample = self.current_sample as f64 - rem_bars * self.samples_per_bar();
     }
 
     /// Sets the [`Accent`] of one base pulse immediately, without restarting the [`Bar`].
@@ -544,5 +548,46 @@ mod tests {
         assert_eq!(snap.pulse_index, 1);
         assert!((snap.bar_phase - 0.375).abs() < 1e-9);
         assert!((snap.pulse_phase - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mid_bar_tempo_change_after_many_bars_preserves_phase_and_rebases_anchor() {
+        let mut sched = Scheduler::new(48_000, Tempo::new(120.0).unwrap(), Bar::four_four());
+        sched.start();
+        // 100 full bars at 120 BPM (96_000 samples/bar) + quarter of bar 100 (24_000 samples).
+        let advance = 100 * 96_000 + 24_000;
+        let mut cursor = 0usize;
+        while cursor < advance {
+            let chunk = (advance - cursor).min(48_000);
+            sched.advance_block(chunk, |_| {});
+            cursor += chunk;
+        }
+        let before = sched.snapshot();
+        assert_eq!(before.bar_index, 100);
+        assert!((before.bar_phase - 0.25).abs() < 1e-9);
+
+        // Double Tempo to 240 BPM; bar_index and phase must stay intact and anchor must rebase.
+        sched.set_tempo(Tempo::new(240.0).unwrap());
+        let after = sched.snapshot();
+        assert_eq!(after.bar_index, 100);
+        assert!((after.bar_phase - 0.25).abs() < 1e-9);
+        assert!(
+            sched.anchor_sample >= 0.0,
+            "expected anchor_sample to stay non-negative after rebase, got {}",
+            sched.anchor_sample
+        );
+        assert_eq!(sched.anchor_bar_index, 100);
+
+        // Remaining 3 pulses of bar 100 at 240 BPM are 12_000 samples apart.
+        let mut pulses = Vec::new();
+        sched.advance_block(48_000, |ev| pulses.push(ev));
+        let bar100: Vec<usize> = pulses
+            .iter()
+            .filter(|ev| ev.bar_index == 100)
+            .map(|ev| ev.frame_offset)
+            .collect();
+        assert_eq!(bar100, [0, 12_000, 24_000]);
+        let bar101_downbeat = pulses.iter().find(|ev| ev.bar_index == 101).unwrap();
+        assert_eq!(bar101_downbeat.frame_offset, 36_000);
     }
 }

@@ -18,7 +18,7 @@ use crate::domain::{
 )]
 pub struct Cli {
     /// Tempo in beats per minute (20.0–400.0), counted in the Beat Unit. Defaults to 120.0.
-    #[arg(value_name = "BPM", value_parser = parse_tempo)]
+    #[arg(value_name = "BPM", value_parser = parse_domain::<Tempo>)]
     pub tempo: Option<Tempo>,
 
     /// Meter such as 4/4, 6/8, or 7/8. Defaults to 4/4.
@@ -30,7 +30,7 @@ pub struct Cli {
     pub grouping: Option<Grouping>,
 
     /// Note value the tempo counts: whole, half, dotted-half, quarter, dotted-quarter,
-    /// eighth, dotted-eighth, sixteenth (or 1, 2, 2., 4, 4., 8, 8., 16).
+    /// eighth, dotted-eighth, sixteenth, thirty-second (or 1, 2, 2., 4, 4., 8, 8., 16, 32).
     /// Defaults to the Meter's natural Beat Unit (quarter in 4/4, dotted-quarter in 6/8).
     #[arg(long, value_name = "UNIT", value_parser = parse_domain::<BeatUnit>)]
     pub beat_unit: Option<BeatUnit>,
@@ -193,17 +193,6 @@ impl Cli {
         }
         Ok(bar)
     }
-}
-
-fn parse_tempo(raw: &str) -> Result<Tempo, String> {
-    let bpm: f64 = raw.parse().map_err(|_| {
-        format!(
-            "invalid tempo '{raw}': expected a number between {} and {}",
-            Tempo::MIN_BPM,
-            Tempo::MAX_BPM
-        )
-    })?;
-    Tempo::new(bpm).map_err(|err: DomainError| err.to_string())
 }
 
 fn parse_domain<T>(raw: &str) -> Result<T, String>
@@ -433,5 +422,21 @@ mod tests {
         );
 
         assert!(Cli::try_parse_from(["takt", "--headless", "--live"]).is_err());
+    }
+
+    #[test]
+    fn cli_tempo_rounds_to_tenths_and_supports_thirty_second_beat_unit() {
+        let cli = Cli::try_parse_from([
+            "takt",
+            "--headless",
+            "120.46",
+            "7/32",
+            "--beat-unit",
+            "thirty-second",
+        ])
+        .unwrap();
+        assert_eq!(cli.resolved_tempo().bpm(), 120.5);
+        let bar = cli.resolved_bar().unwrap();
+        assert_eq!(bar.beat_unit(), BeatUnit::ThirtySecond);
     }
 }

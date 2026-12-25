@@ -13,21 +13,25 @@ impl MixVolumes {
     pub const MIN_GAIN: f32 = 0.0;
     pub const MAX_GAIN: f32 = 2.0;
 
+    /// Clamps a single linear gain value to [`Self::MIN_GAIN`]..=[`Self::MAX_GAIN`],
+    /// replacing non-finite (`NaN`/`Inf`) inputs with `1.0`.
+    #[inline]
+    pub fn clamp_gain(gain: f32) -> f32 {
+        if gain.is_finite() {
+            gain.clamp(Self::MIN_GAIN, Self::MAX_GAIN)
+        } else {
+            1.0
+        }
+    }
+
     /// Clamps every channel to [`Self::MIN_GAIN`]..=[`Self::MAX_GAIN`], replacing non-finite
     /// values with `1.0`.
     #[must_use]
     pub fn clamped(self) -> Self {
-        fn clamp_gain(v: f32) -> f32 {
-            if v.is_finite() {
-                v.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN)
-            } else {
-                1.0
-            }
-        }
         Self {
-            master: clamp_gain(self.master),
-            beat: clamp_gain(self.beat),
-            subdivision: clamp_gain(self.subdivision),
+            master: Self::clamp_gain(self.master),
+            beat: Self::clamp_gain(self.beat),
+            subdivision: Self::clamp_gain(self.subdivision),
         }
     }
 }
@@ -187,5 +191,15 @@ mod tests {
         assert_eq!(list.move_down(2), None);
         assert_eq!(list.move_down(0), Some(1));
         assert_eq!(list.presets[1].name, "Ballad");
+    }
+
+    #[test]
+    fn mix_volumes_clamp_gain_bounds_and_resets_non_finite() {
+        assert_eq!(MixVolumes::clamp_gain(-0.5), MixVolumes::MIN_GAIN);
+        assert_eq!(MixVolumes::clamp_gain(3.5), MixVolumes::MAX_GAIN);
+        assert_eq!(MixVolumes::clamp_gain(0.75), 0.75);
+        assert_eq!(MixVolumes::clamp_gain(f32::NAN), 1.0);
+        assert_eq!(MixVolumes::clamp_gain(f32::INFINITY), 1.0);
+        assert_eq!(MixVolumes::clamp_gain(f32::NEG_INFINITY), 1.0);
     }
 }

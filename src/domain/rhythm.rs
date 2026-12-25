@@ -31,7 +31,7 @@ pub enum DomainError {
     MeterSyntax(String),
 
     #[error(
-        "invalid beat unit '{0}': expected one of whole, half, dotted-half, quarter, dotted-quarter, eighth, dotted-eighth, sixteenth (or 1, 2, 2., 4, 4., 8, 8., 16)"
+        "invalid beat unit '{0}': expected one of whole, half, dotted-half, quarter, dotted-quarter, eighth, dotted-eighth, sixteenth, thirty-second (or 1, 2, 2., 4, 4., 8, 8., 16, 32)"
     )]
     BeatUnitSyntax(String),
 
@@ -159,11 +159,12 @@ pub enum BeatUnit {
     Eighth,
     DottedEighth,
     Sixteenth,
+    ThirtySecond,
 }
 
 impl BeatUnit {
     /// All supported [`BeatUnit`] note values ordered from longest to shortest.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Whole,
         Self::DottedHalf,
         Self::Half,
@@ -172,6 +173,7 @@ impl BeatUnit {
         Self::DottedEighth,
         Self::Eighth,
         Self::Sixteenth,
+        Self::ThirtySecond,
     ];
 
     /// Duration of this beat unit measured in quarter notes.
@@ -186,6 +188,7 @@ impl BeatUnit {
             Self::DottedEighth => 0.75,
             Self::Eighth => 0.5,
             Self::Sixteenth => 0.25,
+            Self::ThirtySecond => 0.125,
         }
     }
 
@@ -200,6 +203,7 @@ impl BeatUnit {
             Self::Eighth => "eighth",
             Self::DottedEighth => "dotted-eighth",
             Self::Sixteenth => "sixteenth",
+            Self::ThirtySecond => "thirty-second",
         }
     }
 }
@@ -223,6 +227,7 @@ impl FromStr for BeatUnit {
             "eighth" | "8" => Self::Eighth,
             "dotted-eighth" | "8." => Self::DottedEighth,
             "sixteenth" | "16" => Self::Sixteenth,
+            "thirty-second" | "32" => Self::ThirtySecond,
             _ => return Err(DomainError::BeatUnitSyntax(raw.to_owned())),
         };
         Ok(unit)
@@ -328,7 +333,9 @@ impl Meter {
             4 => BeatUnit::Quarter,
             8 if self.numerator >= 6 && self.numerator.is_multiple_of(3) => BeatUnit::DottedQuarter,
             8 => BeatUnit::Eighth,
+            16 if self.numerator >= 6 && self.numerator.is_multiple_of(3) => BeatUnit::DottedEighth,
             16 => BeatUnit::Sixteenth,
+            32 => BeatUnit::ThirtySecond,
             _ => BeatUnit::Quarter,
         }
     }
@@ -454,6 +461,9 @@ impl Grouping {
     /// `beat_index` is the zero-based Beat within the Bar and `beat_phase` is the normalized
     /// progress (`0.0..1.0`) through that Beat.
     pub fn beat_position(&self, bar_phase: f64) -> (u32, f64) {
+        if !bar_phase.is_finite() {
+            return (0, 0.0);
+        }
         let clamped_phase = bar_phase.clamp(0.0, 1.0 - f64::EPSILON);
         let pulse_pos = clamped_phase * f64::from(self.pulse_count);
         let mut cursor = 0.0;
@@ -1027,5 +1037,35 @@ mod tests {
         let (b2, p2) = g.beat_position(5.5 / 7.0);
         assert_eq!(b2, 2);
         assert!((p2 - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn grouping_beat_position_handles_non_finite_phase_safely() {
+        let g: Grouping = "2+2+3".parse().unwrap();
+        assert_eq!(g.beat_position(f64::NAN), (0, 0.0));
+        assert_eq!(g.beat_position(f64::INFINITY), (0, 0.0));
+        assert_eq!(g.beat_position(f64::NEG_INFINITY), (0, 0.0));
+    }
+
+    #[test]
+    fn compound_sixteenth_and_thirty_second_meters_use_natural_defaults() {
+        let six_sixteen = Bar::new("6/16".parse().unwrap());
+        assert_eq!(six_sixteen.beat_unit(), BeatUnit::DottedEighth);
+        assert_eq!(six_sixteen.grouping().to_string(), "3+3");
+        assert_eq!(six_sixteen.accents(), &[X, S, S, M, S, S]);
+
+        let twelve_sixteen = Bar::new("12/16".parse().unwrap());
+        assert_eq!(twelve_sixteen.beat_unit(), BeatUnit::DottedEighth);
+        assert_eq!(twelve_sixteen.grouping().to_string(), "3+3+3+3");
+
+        let five_sixteen = Bar::new("5/16".parse().unwrap());
+        assert_eq!(five_sixteen.beat_unit(), BeatUnit::Sixteenth);
+        assert!(five_sixteen.grouping().is_simple());
+
+        let seven_thirty_second = Bar::new("7/32".parse().unwrap());
+        assert_eq!(seven_thirty_second.beat_unit().name(), "thirty-second");
+        assert_eq!(seven_thirty_second.beat_units_per_pulse(), 1.0);
+        assert!("32".parse::<BeatUnit>().is_ok());
+        assert!("thirty-second".parse::<BeatUnit>().is_ok());
     }
 }

@@ -36,12 +36,10 @@ impl TapTempo {
     /// Records a tap at monotonic timestamp `now` and returns the updated rolling-average
     /// [`Tempo`] once at least two taps have been recorded in the active window.
     pub fn tap(&mut self, now: Duration) -> Option<Tempo> {
-        if let Some(&last) = self.taps.back() {
-            if now < last || now.saturating_sub(last) > Self::IDLE_RESET {
-                self.taps.clear();
-            } else if now == last {
-                return self.compute_tempo();
-            }
+        if self.is_idle(now) {
+            self.taps.clear();
+        } else if self.taps.back().copied() == Some(now) {
+            return self.compute_tempo();
         }
 
         if self.taps.len() == Self::MAX_TAPS {
