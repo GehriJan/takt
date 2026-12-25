@@ -83,7 +83,7 @@ cargo test ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 
 if [[ "$RUN_PTY" -eq 1 && -f scripts/smoke-pty.py ]]; then
     echo "==> Running PTY smoke tests (scripts/smoke-pty.py)"
-    python3 scripts/smoke-pty.py ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
+    python3 -B scripts/smoke-pty.py ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 fi
 
 echo "==> All checks passed."
