@@ -104,8 +104,8 @@ struct VoiceParams {
     trans_mix: f32,
     noise_mix: f32,
     noise_tau_ms: f32,
-    /// One-pole high-pass coefficient on noise (`0.0` = white, closer to `1.0` = brighter).
-    noise_hp: f32,
+    /// One-pole RC high-pass cutoff frequency on noise in Hz (`0.0` = unfiltered white noise).
+    noise_hp_hz: f32,
     attack_ms: f32,
     gain: f32,
     noise_seed: u32,
@@ -126,7 +126,7 @@ impl VoiceParams {
                     trans_mix: 0.28,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.4,
                     gain: 0.90,
                     noise_seed: 1,
@@ -142,7 +142,7 @@ impl VoiceParams {
                     trans_mix: 0.22,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.4,
                     gain: 0.72,
                     noise_seed: 2,
@@ -158,7 +158,7 @@ impl VoiceParams {
                     trans_mix: 0.18,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.4,
                     gain: 0.56,
                     noise_seed: 3,
@@ -174,7 +174,7 @@ impl VoiceParams {
                     trans_mix: 0.16,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.35,
                     gain: 0.38,
                     noise_seed: 4,
@@ -192,7 +192,7 @@ impl VoiceParams {
                     trans_mix: 0.24,
                     noise_mix: 0.42,
                     noise_tau_ms: 2.0,
-                    noise_hp: 0.72,
+                    noise_hp_hz: 3200.0,
                     attack_ms: 0.25,
                     gain: 0.88,
                     noise_seed: 0x1A2B_3C4D,
@@ -208,7 +208,7 @@ impl VoiceParams {
                     trans_mix: 0.20,
                     noise_mix: 0.36,
                     noise_tau_ms: 1.8,
-                    noise_hp: 0.70,
+                    noise_hp_hz: 2800.0,
                     attack_ms: 0.25,
                     gain: 0.70,
                     noise_seed: 0x2B3C_4D5E,
@@ -224,7 +224,7 @@ impl VoiceParams {
                     trans_mix: 0.16,
                     noise_mix: 0.30,
                     noise_tau_ms: 1.5,
-                    noise_hp: 0.68,
+                    noise_hp_hz: 2400.0,
                     attack_ms: 0.25,
                     gain: 0.54,
                     noise_seed: 0x3C4D_5E6F,
@@ -240,7 +240,7 @@ impl VoiceParams {
                     trans_mix: 0.14,
                     noise_mix: 0.26,
                     noise_tau_ms: 1.2,
-                    noise_hp: 0.78,
+                    noise_hp_hz: 4500.0,
                     attack_ms: 0.2,
                     gain: 0.36,
                     noise_seed: 0x4D5E_6F70,
@@ -258,7 +258,7 @@ impl VoiceParams {
                     trans_mix: 0.0,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.35,
                     gain: 0.82,
                     noise_seed: 1,
@@ -274,7 +274,7 @@ impl VoiceParams {
                     trans_mix: 0.0,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.35,
                     gain: 0.65,
                     noise_seed: 2,
@@ -290,7 +290,7 @@ impl VoiceParams {
                     trans_mix: 0.0,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.35,
                     gain: 0.50,
                     noise_seed: 3,
@@ -306,7 +306,7 @@ impl VoiceParams {
                     trans_mix: 0.0,
                     noise_mix: 0.0,
                     noise_tau_ms: 1.0,
-                    noise_hp: 0.0,
+                    noise_hp_hz: 0.0,
                     attack_ms: 0.3,
                     gain: 0.34,
                     noise_seed: 4,
@@ -325,7 +325,7 @@ impl VoiceParams {
                     trans_mix: 0.25,
                     noise_mix: 0.48,
                     noise_tau_ms: 5.5,
-                    noise_hp: 0.62,
+                    noise_hp_hz: 2800.0,
                     attack_ms: 0.3,
                     gain: 0.90,
                     noise_seed: 0x5E6F_7081,
@@ -342,7 +342,7 @@ impl VoiceParams {
                     trans_mix: 0.18,
                     noise_mix: 0.35,
                     noise_tau_ms: 4.0,
-                    noise_hp: 0.72,
+                    noise_hp_hz: 3600.0,
                     attack_ms: 0.3,
                     gain: 0.70,
                     noise_seed: 0x6F70_8192,
@@ -359,7 +359,7 @@ impl VoiceParams {
                     trans_mix: 0.10,
                     noise_mix: 0.18,
                     noise_tau_ms: 3.0,
-                    noise_hp: 0.55,
+                    noise_hp_hz: 1600.0,
                     attack_ms: 0.4,
                     gain: 0.54,
                     noise_seed: 0x7081_92A3,
@@ -376,7 +376,7 @@ impl VoiceParams {
                     trans_mix: 0.0,
                     noise_mix: 0.75,
                     noise_tau_ms: 9.0,
-                    noise_hp: 0.86,
+                    noise_hp_hz: 7000.0,
                     attack_ms: 0.4,
                     gain: 0.36,
                     noise_seed: 0x8192_A3B4,
@@ -429,6 +429,11 @@ impl DspVoice {
         let decay2 = (-1000.0 / (p.tau2_ms * sr)).exp();
         let trans_decay = (-1000.0 / (p.tau_trans_ms * sr)).exp();
         let noise_decay = (-1000.0 / (p.noise_tau_ms * sr)).exp();
+        let noise_hp = if p.noise_hp_hz > 0.0 {
+            sr / (sr + TAU * p.noise_hp_hz)
+        } else {
+            0.0
+        };
         let attack_len = ((sr * p.attack_ms * 0.001).round() as u32).max(1);
 
         Self {
@@ -446,7 +451,7 @@ impl DspVoice {
             trans_decay,
             noise_env: p.noise_mix,
             noise_decay,
-            noise_hp: p.noise_hp,
+            noise_hp,
             noise_prev_raw: 0.0,
             noise_prev_hp: 0.0,
             rng_state: p.noise_seed.max(1),
@@ -467,28 +472,49 @@ impl DspVoice {
             1.0
         };
 
-        let mut sig = self.phase1.sin() * self.env1;
-        if self.env2 > 0.0 {
+        let mut sig = if self.env1 > SILENCE_THRESHOLD {
+            let s = self.phase1.sin() * self.env1;
+            self.phase1 = wrap_phase(self.phase1 + self.inc1);
+            self.env1 *= self.decay1;
+            if self.env1 <= SILENCE_THRESHOLD {
+                self.env1 = 0.0;
+            }
+            s
+        } else {
+            0.0
+        };
+        if self.env2 > SILENCE_THRESHOLD {
             sig += self.phase2.sin() * self.env2;
             self.phase2 = wrap_phase(self.phase2 + self.inc2);
             self.env2 *= self.decay2;
+            if self.env2 <= SILENCE_THRESHOLD {
+                self.env2 = 0.0;
+            }
         }
-        if self.trans_env > 0.0 {
+        if self.trans_env > SILENCE_THRESHOLD {
             sig += self.trans_phase.sin() * self.trans_env;
             self.trans_phase = wrap_phase(self.trans_phase + self.trans_inc);
             self.trans_env *= self.trans_decay;
+            if self.trans_env <= SILENCE_THRESHOLD {
+                self.trans_env = 0.0;
+            }
         }
-        if self.noise_env > 0.0 {
+        if self.noise_env > SILENCE_THRESHOLD {
             let raw = next_white_noise(&mut self.rng_state);
-            let hp = self.noise_hp * (self.noise_prev_hp + raw - self.noise_prev_raw);
-            self.noise_prev_raw = raw;
-            self.noise_prev_hp = hp;
-            sig += hp * self.noise_env;
+            let noise = if self.noise_hp > 0.0 {
+                let hp = self.noise_hp * (self.noise_prev_hp + raw - self.noise_prev_raw);
+                self.noise_prev_raw = raw;
+                self.noise_prev_hp = hp;
+                hp
+            } else {
+                raw
+            };
+            sig += noise * self.noise_env;
             self.noise_env *= self.noise_decay;
+            if self.noise_env <= SILENCE_THRESHOLD {
+                self.noise_env = 0.0;
+            }
         }
-
-        self.phase1 = wrap_phase(self.phase1 + self.inc1);
-        self.env1 *= self.decay1;
 
         sig * attack * self.gain
     }
@@ -621,5 +647,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dsp_voice_flushes_decayed_envelopes_without_subnormals() {
+        for kit in BuiltinKit::ALL {
+            for tier in [
+                ClickTier::Strong,
+                ClickTier::Medium,
+                ClickTier::Soft,
+                ClickTier::Subdivision,
+            ] {
+                let mut voice = DspVoice::trigger(kit, tier, 48_000);
+                while voice.is_active() {
+                    let _ = voice.next_sample();
+                    assert!(
+                        !voice.env1.is_subnormal()
+                            && !voice.env2.is_subnormal()
+                            && !voice.trans_env.is_subnormal()
+                            && !voice.noise_env.is_subnormal(),
+                        "{kit} {tier:?} entered subnormal envelope state"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_high_pass_makes_percussion_subdivision_brighter_than_soft_and_sample_rate_consistent()
+    {
+        // Measure normalized mean-square slope of the noise filter's response by comparing
+        // average zero-crossing frequency (Hz) of the noise-only contribution across tiers/rates.
+        let noise_zcr_hz = |tier: ClickTier, sample_rate: u32| -> f32 {
+            let mut voice = DspVoice::trigger(BuiltinKit::Percussion, tier, sample_rate);
+            // Isolate the noise branch to measure the high-pass filter directly.
+            voice.env1 = 0.0;
+            voice.env2 = 0.0;
+            voice.trans_env = 0.0;
+            voice.noise_env = 1.0;
+            voice.noise_decay = 1.0;
+            voice.attack_len = 1;
+            voice.attack_pos = 1;
+            let n = sample_rate as usize / 4; // 250 ms of filtered noise
+            let mut prev = 0.0_f32;
+            let mut crossings = 0usize;
+            for i in 0..n {
+                let s = voice.next_sample();
+                if i > 0 && (prev <= 0.0) != (s <= 0.0) {
+                    crossings += 1;
+                }
+                prev = s;
+            }
+            (crossings as f32 / 2.0) / (n as f32 / sample_rate as f32)
+        };
+
+        let soft_zcr_48k = noise_zcr_hz(ClickTier::Soft, 48_000);
+        let sub_zcr_48k = noise_zcr_hz(ClickTier::Subdivision, 48_000);
+        assert!(
+            sub_zcr_48k > soft_zcr_48k + 1_000.0,
+            "expected Percussion Subdivision HPF ({sub_zcr_48k:.0} Hz) to be brighter than Soft ({soft_zcr_48k:.0} Hz)"
+        );
+
+        // At 96 kHz vs 48 kHz, a fixed sample-rate-independent RC cutoff should keep the
+        // filter coefficient consistent with its cutoff frequency rather than shifting 2x.
+        let v48 = DspVoice::trigger(BuiltinKit::Percussion, ClickTier::Subdivision, 48_000);
+        let v96 = DspVoice::trigger(BuiltinKit::Percussion, ClickTier::Subdivision, 96_000);
+        assert!(
+            v96.noise_hp > v48.noise_hp,
+            "expected 96 kHz RC HPF alpha ({}) > 48 kHz alpha ({}) for same cutoff Hz",
+            v96.noise_hp,
+            v48.noise_hp
+        );
     }
 }

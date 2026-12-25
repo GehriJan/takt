@@ -101,6 +101,26 @@ impl SampleKitData {
             ClickTier::Subdivision => self.subdivision.as_deref().unwrap_or(&self.soft),
         }
     }
+
+    /// Resamples all in-memory buffers to `target_sample_rate` off the audio thread.
+    ///
+    /// Used as a resilience fallback during audio reconnect if the original kit files on
+    /// disk are no longer accessible.
+    pub fn resampled(&self, target_sample_rate: u32) -> Self {
+        let target = target_sample_rate.max(1);
+        Self {
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            sample_rate: target,
+            strong: resample_mono(&self.strong, self.sample_rate, target).into_boxed_slice(),
+            medium: resample_mono(&self.medium, self.sample_rate, target).into_boxed_slice(),
+            soft: resample_mono(&self.soft, self.sample_rate, target).into_boxed_slice(),
+            subdivision: self
+                .subdivision
+                .as_ref()
+                .map(|buf| resample_mono(buf, self.sample_rate, target).into_boxed_slice()),
+        }
+    }
 }
 
 /// A ready-to-play **Sound Kit** (either a zero-asset built-in DSP kit or a decoded custom pack).
@@ -152,6 +172,7 @@ pub struct KitInfo {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KitManifest {
     name: Option<String>,
     strong: String,
@@ -190,7 +211,7 @@ pub fn list_kits(config_dir: Option<&Path>) -> Vec<KitInfo> {
         let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if folder_name.starts_with('.') {
+        if folder_name.starts_with('.') || BuiltinKit::from_name(folder_name).is_some() {
             continue;
         }
         let manifest_path = path.join("kit.toml");
@@ -238,24 +259,52 @@ pub fn load_kit(
         return Err(KitError::InvalidName(name.to_owned()));
     }
 
-    let expected_dir = config_dir.map(|dir| kits_dir(dir).join(trimmed));
-    let Some(kit_dir) = expected_dir else {
+    let Some(dir) = config_dir else {
         return Err(KitError::NotFound {
             name: trimmed.to_owned(),
             expected_path: format!("<config_dir>/kits/{trimmed}/kit.toml"),
         });
     };
 
-    let manifest_path = kit_dir.join("kit.toml");
-    if !manifest_path.is_file() {
-        return Err(KitError::NotFound {
+    let kits_root = kits_dir(dir);
+    let (canonical_id, kit_dir) =
+        resolve_custom_kit_dir(&kits_root, trimmed).ok_or_else(|| KitError::NotFound {
             name: trimmed.to_owned(),
-            expected_path: manifest_path.display().to_string(),
-        });
-    }
+            expected_path: kits_root
+                .join(trimmed)
+                .join("kit.toml")
+                .display()
+                .to_string(),
+        })?;
 
-    let data = load_custom_kit_from_dir(trimmed, &kit_dir, target_sample_rate)?;
+    let data = load_custom_kit_from_dir(&canonical_id, &kit_dir, target_sample_rate)?;
     Ok(SoundKit::Custom(Arc::new(data)))
+}
+
+/// Resolves a custom kit directory under `kits_root`, matching case-insensitively and
+/// returning the canonical on-disk folder name.
+fn resolve_custom_kit_dir(kits_root: &Path, query: &str) -> Option<(String, PathBuf)> {
+    let entries = fs::read_dir(kits_root).ok()?;
+    let mut ci_match: Option<(String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if folder_name.starts_with('.') || !path.join("kit.toml").is_file() {
+            continue;
+        }
+        if folder_name == query {
+            return Some((folder_name.to_owned(), path));
+        }
+        if ci_match.is_none() && folder_name.eq_ignore_ascii_case(query) {
+            ci_match = Some((folder_name.to_owned(), path));
+        }
+    }
+    ci_match
 }
 
 /// Loads and decodes a custom **Sound Kit** directly from `kit_dir` (containing `kit.toml`).
@@ -280,42 +329,24 @@ pub fn load_custom_kit_from_dir(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| id.to_owned());
 
-    let strong = load_slot(
+    let loader = SlotLoader {
         kit_dir,
-        &manifest_path,
-        "strong",
-        &manifest.strong,
-        target_sample_rate,
-    )?;
-    let medium = load_slot(
-        kit_dir,
-        &manifest_path,
-        "medium",
-        &manifest.medium,
-        target_sample_rate,
-    )?;
-    let soft = load_slot(
-        kit_dir,
-        &manifest_path,
-        "soft",
-        &manifest.soft,
-        target_sample_rate,
-    )?;
-    let subdivision = match manifest.subdivision {
-        Some(path_str) => Some(load_slot(
-            kit_dir,
-            &manifest_path,
-            "subdivision",
-            &path_str,
-            target_sample_rate,
-        )?),
-        None => None,
+        manifest_path: &manifest_path,
+        target_sample_rate: target_sample_rate.max(1),
     };
+    let strong = loader.load("strong", &manifest.strong)?;
+    let medium = loader.load("medium", &manifest.medium)?;
+    let soft = loader.load("soft", &manifest.soft)?;
+    let subdivision = manifest
+        .subdivision
+        .as_deref()
+        .map(|path_str| loader.load("subdivision", path_str))
+        .transpose()?;
 
     Ok(SampleKitData {
         id: id.to_owned(),
         display_name,
-        sample_rate: target_sample_rate.max(1),
+        sample_rate: loader.target_sample_rate,
         strong,
         medium,
         soft,
@@ -323,33 +354,35 @@ pub fn load_custom_kit_from_dir(
     })
 }
 
-fn load_slot(
-    kit_dir: &Path,
-    manifest_path: &Path,
-    slot: &'static str,
-    raw_path: &str,
+struct SlotLoader<'a> {
+    kit_dir: &'a Path,
+    manifest_path: &'a Path,
     target_sample_rate: u32,
-) -> Result<Box<[f32]>, KitError> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return Err(KitError::EmptySlotPath {
-            path: manifest_path.to_path_buf(),
-            slot,
-        });
-    }
+}
 
-    let sample_path = {
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            kit_dir.join(p)
+impl SlotLoader<'_> {
+    fn load(&self, slot: &'static str, raw_path: &str) -> Result<Box<[f32]>, KitError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(KitError::EmptySlotPath {
+                path: self.manifest_path.to_path_buf(),
+                slot,
+            });
         }
-    };
 
-    let (mono, src_rate) = decode_audio_file(&sample_path, slot)?;
-    let resampled = resample_mono(&mono, src_rate, target_sample_rate.max(1));
-    Ok(resampled.into_boxed_slice())
+        let sample_path = {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.kit_dir.join(p)
+            }
+        };
+
+        let (mono, src_rate) = decode_audio_file(&sample_path, slot)?;
+        let resampled = resample_mono(&mono, src_rate, self.target_sample_rate);
+        Ok(resampled.into_boxed_slice())
+    }
 }
 
 /// Decodes a WAV, FLAC, or OGG file into mono `f32` PCM samples and returns `(samples, sample_rate)`.
@@ -467,11 +500,11 @@ fn decode_audio_file(path: &Path, slot: &'static str) -> Result<(Vec<f32>, u32),
         let interleaved = buf.samples();
 
         if channels == 1 {
-            mono.extend_from_slice(interleaved);
+            mono.extend(interleaved.iter().map(|&s| sanitize_sample(s)));
         } else {
             let inv_ch = 1.0 / channels as f32;
             for frame in interleaved.chunks_exact(channels) {
-                let sum: f32 = frame.iter().copied().sum();
+                let sum: f32 = frame.iter().map(|&s| sanitize_sample(s)).sum();
                 mono.push(sum * inv_ch);
             }
         }
@@ -487,11 +520,16 @@ fn decode_audio_file(path: &Path, slot: &'static str) -> Result<(Vec<f32>, u32),
     Ok((mono, sample_rate))
 }
 
+#[inline]
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 /// Resamples mono `f32` audio from `src_rate` to `dst_rate` using band-limited Lanczos-3
 /// windowed-sinc interpolation. Runs strictly off the audio thread.
 pub fn resample_mono(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if input.is_empty() || src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
-        return input.to_vec();
+        return input.iter().map(|&s| sanitize_sample(s)).collect();
     }
 
     let ratio = f64::from(dst_rate) / f64::from(src_rate);
@@ -517,7 +555,7 @@ pub fn resample_mono(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
             let dx = center - idx as f64;
             let x = dx * cutoff;
             let w = lanczos_kernel(x, a);
-            acc += f64::from(input[clamped]) * w;
+            acc += f64::from(sanitize_sample(input[clamped])) * w;
             weight_sum += w;
         }
 
@@ -757,6 +795,212 @@ subdivision = "sub.wav"
         .unwrap();
         let err = load_kit("corrupt", 48_000, Some(&cfg)).unwrap_err();
         assert!(err.to_string().contains("failed to decode"));
+
+        fs::remove_dir_all(&cfg).unwrap();
+    }
+
+    fn write_wav_f32(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]) {
+        let data_bytes = (samples.len() * 4) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * u32::from(channels) * 4;
+        let block_align = channels * 4;
+
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    /// Writes a minimal valid mono 16-bit FLAC file containing one verbatim frame.
+    fn write_minimal_flac_16bit_mono(path: &Path, sample_rate: u32, samples: &[i16]) {
+        fn crc8(data: &[u8]) -> u8 {
+            let mut crc = 0u8;
+            for &b in data {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+
+        fn crc16(data: &[u8]) -> u16 {
+            let mut crc = 0u16;
+            for &b in data {
+                crc ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000 != 0 {
+                        (crc << 1) ^ 0x8005
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+
+        let block_size = samples.len() as u16;
+        assert!(block_size >= 16);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+
+        // Last-metadata-block flag (0x80) | STREAMINFO (0), length = 34 bytes.
+        out.push(0x80);
+        out.extend_from_slice(&[0x00, 0x00, 0x22]);
+        // min/max block size
+        out.extend_from_slice(&block_size.to_be_bytes());
+        out.extend_from_slice(&block_size.to_be_bytes());
+        // min/max frame size (0 = unknown)
+        out.extend_from_slice(&[0; 6]);
+        // 20-bit sample_rate | 3-bit (channels - 1 = 0) | 5-bit (bps - 1 = 15) | 36-bit total_samples
+        let sr_ch_bps_hi: u64 =
+            (u64::from(sample_rate) << 44) | (15u64 << 36) | (samples.len() as u64);
+        out.extend_from_slice(&sr_ch_bps_hi.to_be_bytes());
+        // 16-byte MD5 (all zeros = unset)
+        out.extend_from_slice(&[0; 16]);
+
+        // Frame header (fixed blocksize, custom 16-bit blocksize, 48 kHz code 0b1010, mono, 16-bit)
+        assert_eq!(sample_rate, 48_000);
+        let frame_start = out.len();
+        out.push(0xFF);
+        out.push(0xF8); // sync + fixed blocksize
+        out.push(0x7A); // blocksize: 16-bit at end of header (0b0111), sample_rate: 48 kHz (0b1010)
+        out.push(0x08); // channel assignment: mono (0b0000), sample size: 16-bit (0b100), reserved 0
+        out.push(0x00); // UTF-8 coded frame number 0
+        out.extend_from_slice(&(block_size - 1).to_be_bytes());
+        let hdr_crc = crc8(&out[frame_start..]);
+        out.push(hdr_crc);
+
+        // Subframe header: 0 padding | 0b000001 VERBATIM | 0 wasted bits = 0x02
+        out.push(0x02);
+        for &s in samples {
+            out.extend_from_slice(&s.to_be_bytes());
+        }
+        let frame_crc = crc16(&out[frame_start..]);
+        out.extend_from_slice(&frame_crc.to_be_bytes());
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn kit_manifest_rejects_unknown_keys() {
+        let cfg = unique_temp_dir("unknown-key");
+        let kit_dir = kits_dir(&cfg).join("typo-kit");
+        fs::create_dir_all(&kit_dir).unwrap();
+        let wav = sine_i16(1000.0, 48_000, 240, 0.7);
+        write_wav_16bit(&kit_dir.join("c.wav"), 48_000, 1, &wav);
+        fs::write(
+            kit_dir.join("kit.toml"),
+            "strong = \"c.wav\"\nmedium = \"c.wav\"\nsoft = \"c.wav\"\nsubdivison = \"c.wav\"\n",
+        )
+        .unwrap();
+
+        let err = load_kit("typo-kit", 48_000, Some(&cfg)).unwrap_err();
+        assert!(
+            matches!(err, KitError::ParseManifest { .. }),
+            "expected ParseManifest on typo key, got {err}"
+        );
+        fs::remove_dir_all(&cfg).unwrap();
+    }
+
+    #[test]
+    fn float_wav_with_non_finite_samples_is_sanitized_to_zero() {
+        let cfg = unique_temp_dir("nan-wav");
+        let kit_dir = kits_dir(&cfg).join("nan-kit");
+        fs::create_dir_all(&kit_dir).unwrap();
+        let dirty = [
+            0.5_f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            0.25,
+        ];
+        write_wav_f32(&kit_dir.join("dirty.wav"), 44_100, 1, &dirty);
+        fs::write(
+            kit_dir.join("kit.toml"),
+            "strong = \"dirty.wav\"\nmedium = \"dirty.wav\"\nsoft = \"dirty.wav\"\n",
+        )
+        .unwrap();
+
+        let loaded = load_kit("nan-kit", 48_000, Some(&cfg)).unwrap();
+        let data = loaded.custom_data().unwrap();
+        assert!(
+            data.strong.iter().all(|s| s.is_finite()),
+            "expected all decoded/resampled samples to be finite"
+        );
+        fs::remove_dir_all(&cfg).unwrap();
+    }
+
+    #[test]
+    fn list_kits_skips_builtin_name_collisions_and_load_kit_resolves_case_insensitively() {
+        let cfg = unique_temp_dir("casing");
+        let colliding = kits_dir(&cfg).join("Woodblock");
+        fs::create_dir_all(&colliding).unwrap();
+        let wav = sine_i16(1000.0, 48_000, 240, 0.7);
+        write_wav_16bit(&colliding.join("c.wav"), 48_000, 1, &wav);
+        fs::write(
+            colliding.join("kit.toml"),
+            "strong = \"c.wav\"\nmedium = \"c.wav\"\nsoft = \"c.wav\"\n",
+        )
+        .unwrap();
+
+        let custom = kits_dir(&cfg).join("Studio-Rim");
+        fs::create_dir_all(&custom).unwrap();
+        write_wav_16bit(&custom.join("c.wav"), 48_000, 1, &wav);
+        fs::write(
+            custom.join("kit.toml"),
+            "strong = \"c.wav\"\nmedium = \"c.wav\"\nsoft = \"c.wav\"\n",
+        )
+        .unwrap();
+
+        let listed = list_kits(Some(&cfg));
+        assert_eq!(listed.len(), 5, "colliding built-in folder must be skipped");
+        assert_eq!(listed[4].id, "Studio-Rim");
+
+        let loaded = load_kit("studio-rim", 48_000, Some(&cfg)).unwrap();
+        assert_eq!(loaded.id(), "Studio-Rim");
+        fs::remove_dir_all(&cfg).unwrap();
+    }
+
+    #[test]
+    fn custom_flac_kit_decodes_via_symphonia() {
+        let cfg = unique_temp_dir("flac");
+        let kit_dir = kits_dir(&cfg).join("flac-kit");
+        fs::create_dir_all(&kit_dir).unwrap();
+        let pcm = sine_i16(1000.0, 48_000, 256, 0.8);
+        write_minimal_flac_16bit_mono(&kit_dir.join("click.flac"), 48_000, &pcm);
+        fs::write(
+            kit_dir.join("kit.toml"),
+            "name = \"FLAC Click\"\nstrong = \"click.flac\"\nmedium = \"click.flac\"\nsoft = \"click.flac\"\n",
+        )
+        .unwrap();
+
+        let loaded = load_kit("flac-kit", 48_000, Some(&cfg)).unwrap();
+        let data = loaded.custom_data().unwrap();
+        assert_eq!(data.strong.len(), 256);
+        let peak = data.strong.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.75,
+            "expected decoded FLAC sine peak > 0.75, got {peak}"
+        );
 
         fs::remove_dir_all(&cfg).unwrap();
     }

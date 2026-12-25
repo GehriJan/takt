@@ -11,15 +11,6 @@ pub const VOICE_POOL_SIZE: usize = 16;
 /// Exponential gain-smoothing time constant (5 ms prevents audible clicks/pops on gain steps).
 const GAIN_SMOOTH_TAU_SECS: f32 = 0.005;
 
-#[inline]
-fn clamp_gain(gain: f32) -> f32 {
-    if gain.is_finite() {
-        gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN)
-    } else {
-        1.0
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SmoothedGain {
     current: f32,
@@ -233,17 +224,20 @@ impl VoicePool {
 
     pub fn set_master_gain(&mut self, gain: f32) {
         let snap = self.active_count() == 0;
-        self.master_gain.set_target(clamp_gain(gain), snap);
+        self.master_gain
+            .set_target(MixVolumes::clamp_gain(gain), snap);
     }
 
     pub fn set_beat_gain(&mut self, gain: f32) {
         let snap = self.active_count() == 0;
-        self.beat_gain.set_target(clamp_gain(gain), snap);
+        self.beat_gain
+            .set_target(MixVolumes::clamp_gain(gain), snap);
     }
 
     pub fn set_subdivision_gain(&mut self, gain: f32) {
         let snap = self.active_count() == 0;
-        self.subdivision_gain.set_target(clamp_gain(gain), snap);
+        self.subdivision_gain
+            .set_target(MixVolumes::clamp_gain(gain), snap);
     }
 
     /// Returns the number of currently active voices.
