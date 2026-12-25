@@ -8,10 +8,13 @@ use clap::Parser;
 
 use takt::audio::{AudioEngine, AudioStatus, EngineConfig, list_kits, list_output_devices};
 use takt::cli::Cli;
-use takt::config::config_dir;
+use takt::config::{AppConfig, config_dir, load_config};
 use takt::domain::Bar;
+use takt::tui::app::TuiOptions;
 use takt::tui::backend::PlaybackController;
+use takt::tui::keymap::Keymap;
 use takt::tui::run_tui;
+use takt::tui::theme::Theme;
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -43,7 +46,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_session(cli: &Cli) -> Result<(EngineConfig, Option<String>), String> {
+struct SessionSetup {
+    app_config: AppConfig,
+    engine_config: EngineConfig,
+    swing_notice: Option<String>,
+}
+
+fn resolve_session(cli: &Cli) -> Result<SessionSetup, String> {
+    let cfg_dir = config_dir();
+    let app_config = load_config(cfg_dir.as_deref()).map_err(|e| e.to_string())?;
     let tempo = cli.resolved_tempo();
     let bar = cli.resolved_bar().map_err(|e| e.to_string())?;
     let swing_notice = if !bar.swing().is_straight() && bar.effective_swing().is_straight() {
@@ -55,21 +66,49 @@ fn resolve_session(cli: &Cli) -> Result<(EngineConfig, Option<String>), String> 
         None
     };
 
-    let cfg = EngineConfig {
-        device_name: cli.device.clone(),
-        kit_name: cli.resolved_kit_name().to_owned(),
-        config_dir: config_dir(),
+    let engine_config = EngineConfig {
+        device_name: cli.resolved_device(app_config.device.as_deref()),
+        kit_name: cli.resolved_kit_name(app_config.kit.as_deref()).to_owned(),
+        config_dir: cfg_dir,
         tempo,
         bar,
         mix: cli.resolved_mix(),
     };
-    Ok((cfg, swing_notice))
+    Ok(SessionSetup {
+        app_config,
+        engine_config,
+        swing_notice,
+    })
 }
 
 fn run_interactive(cli: Cli) -> Result<(), String> {
-    let (cfg, notice) = resolve_session(&cli)?;
-    let controller = PlaybackController::open(cfg, cli.visual_only).map_err(|e| e.to_string())?;
-    run_tui(controller, notice).map_err(|e| format!("terminal error: {e}"))
+    let setup = resolve_session(&cli)?;
+    let selected_theme = setup
+        .app_config
+        .resolve_theme(cli.theme.as_deref())
+        .map_err(|e| e.to_string())?;
+    let themes: Vec<Theme> = setup
+        .app_config
+        .themes
+        .iter()
+        .map(Theme::from_palette)
+        .collect();
+    let active_theme_index = themes
+        .iter()
+        .position(|t| t.name.eq_ignore_ascii_case(&selected_theme.name))
+        .unwrap_or(0);
+    let keymap = Keymap::from_config(&setup.app_config.keymap);
+    let options = TuiOptions {
+        themes,
+        active_theme_index,
+        keymap,
+        show_pendulum: setup.app_config.visualizer.shows_pendulum(),
+        initial_notice: setup.swing_notice,
+    };
+
+    let controller = PlaybackController::open(setup.engine_config, cli.visual_only)
+        .map_err(|e| e.to_string())?;
+    run_tui(controller, options).map_err(|e| format!("terminal error: {e}"))
 }
 
 fn run_listings(cli: &Cli) -> Result<(), String> {
@@ -109,14 +148,14 @@ fn run_listings(cli: &Cli) -> Result<(), String> {
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
-    let (cfg, swing_notice) = resolve_session(&cli)?;
-    let tempo = cfg.tempo;
-    let bar = cfg.bar;
-    if let Some(notice) = swing_notice {
+    let setup = resolve_session(&cli)?;
+    let tempo = setup.engine_config.tempo;
+    let bar = setup.engine_config.bar;
+    if let Some(notice) = setup.swing_notice {
         eprintln!("takt: {notice}");
     }
 
-    let mut engine = AudioEngine::open(cfg).map_err(|e| e.to_string())?;
+    let mut engine = AudioEngine::open(setup.engine_config).map_err(|e| e.to_string())?;
 
     let running = Arc::new(AtomicBool::new(true));
     let running_flag = Arc::clone(&running);

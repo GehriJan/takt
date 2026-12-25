@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::domain::{Accent, Bar, PlaybackSnapshot};
 use crate::tui::app::{App, InputKind, Pane, RhythmField, SoundField};
 use crate::tui::backend::OutputMode;
+use crate::tui::keymap::Action;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{
     BIG_FONT_HEIGHT, big_text_width, render_bar_timeline, render_big_text, render_pendulum,
@@ -81,8 +82,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.text_input().is_some() {
         render_text_input_modal(frame, area, app);
     }
+    if app.theme_picker().is_some() {
+        render_theme_picker_modal(frame, area, app);
+    }
     if app.show_help() {
-        render_help_modal(frame, area, theme);
+        render_help_modal(frame, area, app);
     }
 }
 
@@ -878,12 +882,47 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
-    let hints = if area.width >= 78 {
-        "Space Play  1/2/4/Tab Panes  j/k Nav/BPM  h/l Edit  b BPM  t Tap  m Mute  P Arc  ? Help  q Quit"
+    let km = app.keymap();
+    let hints = if area.width >= 82 {
+        format!(
+            "{} Play  {}/{}/{}/{} Panes  {} BPM  {} Tap  {} Mute  {} Arc  {} Theme  {} Help  {} Quit",
+            km.primary_key(Action::TogglePlay),
+            km.primary_key(Action::FocusMetronome),
+            km.primary_key(Action::FocusRhythm),
+            km.primary_key(Action::FocusSound),
+            km.primary_key(Action::NextPane),
+            km.primary_key(Action::EnterTempo),
+            km.primary_key(Action::TapTempo),
+            km.primary_key(Action::ToggleMute),
+            km.primary_key(Action::TogglePendulum),
+            km.primary_key(Action::OpenThemePicker),
+            km.primary_key(Action::ToggleHelp),
+            km.primary_key(Action::Quit),
+        )
     } else if area.width >= 54 {
-        "Space Play  1/2/4 Panes  b BPM  t Tap  m Mute  ? Help  q Quit"
+        format!(
+            "{} Play  {}/{}/{} Panes  {} BPM  {} Tap  {} Theme  {} Help  {} Quit",
+            km.primary_key(Action::TogglePlay),
+            km.primary_key(Action::FocusMetronome),
+            km.primary_key(Action::FocusRhythm),
+            km.primary_key(Action::FocusSound),
+            km.primary_key(Action::EnterTempo),
+            km.primary_key(Action::TapTempo),
+            km.primary_key(Action::OpenThemePicker),
+            km.primary_key(Action::ToggleHelp),
+            km.primary_key(Action::Quit),
+        )
     } else {
-        "Space Play  1/2/4 Panes  t Tap  ? Help  q"
+        format!(
+            "{} Play  {}/{}/{} Panes  {} Tap  {} Help  {}",
+            km.primary_key(Action::TogglePlay),
+            km.primary_key(Action::FocusMetronome),
+            km.primary_key(Action::FocusRhythm),
+            km.primary_key(Action::FocusSound),
+            km.primary_key(Action::TapTempo),
+            km.primary_key(Action::ToggleHelp),
+            km.primary_key(Action::Quit),
+        )
     };
 
     if area.height >= 2 {
@@ -965,23 +1004,101 @@ fn render_text_input_modal(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let compact = area.height < 18 || area.width < 62;
+fn render_theme_picker_modal(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(picker) = app.theme_picker() else {
+        return;
+    };
+    let theme = app.theme();
+    let themes = app.themes();
+    let modal_w = area.width.saturating_sub(4).clamp(34, 52);
+    let desired_h = (themes.len() as u16).saturating_add(4);
+    let modal_h = desired_h.min(area.height.saturating_sub(2)).max(6);
+    let modal = centered_rect(area, modal_w, modal_h);
+
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background).fg(theme.text))
+        .border_style(Style::default().fg(theme.border_focused))
+        .title(Span::styled(
+            " Color Theme (live preview) ",
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let list_rows = usize::from(inner.height.saturating_sub(1)).max(1);
+    let scroll_start = if picker.selected >= list_rows {
+        picker.selected + 1 - list_rows
+    } else {
+        0
+    };
+    let end = (scroll_start + list_rows).min(themes.len());
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(list_rows + 1);
+    for (idx, candidate) in themes.iter().enumerate().take(end).skip(scroll_start) {
+        let is_sel = idx == picker.selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let tag = if candidate.is_builtin {
+            "built-in"
+        } else {
+            "custom"
+        };
+        let name_style = if is_sel {
+            Style::default()
+                .fg(theme.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let mut spans = vec![
+            Span::styled(marker, name_style),
+            Span::styled(format!("{:<18}", candidate.name), name_style),
+            Span::styled("█", Style::default().fg(candidate.accent_strong)),
+            Span::styled("█", Style::default().fg(candidate.accent_medium)),
+            Span::styled("█", Style::default().fg(candidate.accent_soft)),
+            Span::styled("█", Style::default().fg(candidate.playhead)),
+        ];
+        if inner.width >= 36 {
+            spans.push(Span::styled(
+                format!(" ({tag})"),
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    if inner.height >= 2 {
+        lines.push(Line::from(Span::styled(
+            " j/k preview · Enter apply · Esc cancel",
+            Style::default().fg(theme.text_muted),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_help_modal(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let km = app.keymap();
+    let compact = area.height < 18 || area.width < 64;
     let modal_w = if compact {
         area.width.saturating_sub(2).clamp(36, 54)
     } else {
-        area.width.saturating_sub(4).clamp(36, 66)
+        area.width.saturating_sub(4).clamp(36, 68)
     };
     let modal_h = if compact {
         area.height.min(10)
     } else {
-        area.height.saturating_sub(2).clamp(14, 18)
+        area.height.saturating_sub(2).clamp(15, 19)
     };
     let modal = centered_rect(area, modal_w, modal_h);
 
     frame.render_widget(Clear, modal);
     let block = Block::default()
         .borders(Borders::ALL)
+        .style(Style::default().bg(theme.background).fg(theme.text))
         .border_style(Style::default().fg(theme.border_focused))
         .title(Span::styled(
             " takt — Keyboard Controls ",
@@ -997,55 +1114,120 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         .add_modifier(Modifier::BOLD);
     let text_style = Style::default().fg(theme.text);
 
+    let play = km.primary_key(Action::TogglePlay);
+    let panes = format!(
+        "{}/{}/{}",
+        km.primary_key(Action::FocusMetronome),
+        km.primary_key(Action::FocusRhythm),
+        km.primary_key(Action::FocusSound),
+    );
+    let next_pane = km.primary_key(Action::NextPane);
+    let tempo_up = km.keys_label(Action::TempoUp, 2);
+    let tempo_down = km.keys_label(Action::TempoDown, 2);
+    let coarse = format!(
+        "{}/{}",
+        km.primary_key(Action::TempoUpCoarse),
+        km.primary_key(Action::TempoDownCoarse),
+    );
+    let fine = format!(
+        "{}/{}",
+        km.primary_key(Action::TempoDownFine),
+        km.primary_key(Action::TempoUpFine),
+    );
+    let bpm = km.primary_key(Action::EnterTempo);
+    let tap = km.primary_key(Action::TapTempo);
+    let mute = km.primary_key(Action::ToggleMute);
+    let pendulum = km.primary_key(Action::TogglePendulum);
+    let theme_key = km.primary_key(Action::OpenThemePicker);
+    let help = km.primary_key(Action::ToggleHelp);
+    let quit = km.keys_label(Action::Quit, 2);
+
     let lines: Vec<Line<'static>> = if compact {
-        let rows = [
-            ("Space", "Play / Stop"),
-            ("1/2/4", "Focus panes (Tab / C-hjkl)"),
-            ("k/j h/l", "BPM/Nav · Adjust · Enter edit"),
-            ("K/J [/]", "Tempo ±5 / ±0.1 · b exact BPM"),
-            ("t", "Tap Tempo (2.5s reset)"),
-            ("m / P", "Mute audio / Pendulum arc"),
-            ("? / q", "Help / Quit (Ctrl-C)"),
+        let rows: Vec<(String, String)> = vec![
+            (play, "Play / Stop".to_owned()),
+            (panes, format!("Panes ({next_pane} / C-hjkl)")),
+            (
+                format!(
+                    "{}/{}",
+                    km.primary_key(Action::TempoUp),
+                    km.primary_key(Action::TempoDown)
+                ),
+                "BPM/Nav · h/l Edit · Enter".to_owned(),
+            ),
+            (
+                format!("{coarse} {fine}"),
+                format!("±5 / ±0.1 · {bpm} BPM · {tap} Tap"),
+            ),
+            (
+                format!("{mute}/{pendulum}/{theme_key}"),
+                "Mute / Pendulum / Theme".to_owned(),
+            ),
+            (
+                format!("{help} / {}", km.primary_key(Action::Quit)),
+                "Help / Quit (Ctrl-C)".to_owned(),
+            ),
         ];
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
             .map(|(keys, desc)| {
                 Line::from(vec![
-                    Span::styled(format!(" {:<8}", keys), key_style),
+                    Span::styled(format!(" {:<9}", keys), key_style),
                     Span::styled(desc, text_style),
                 ])
             })
             .collect();
         out.push(Line::from(Span::styled(
-            " Press ? or Esc to close",
+            format!(" Press {help} or Esc to close"),
             Style::default().fg(theme.text_muted),
         )));
         out
     } else {
-        let rows = [
-            ("Space", "Play / Stop"),
-            ("1 / 2 / 4", "Focus Metronome / Rhythm / Sound pane"),
-            ("Tab / C-hjkl", "Cycle or move between panes"),
-            ("k/↑   j/↓", "Tempo ±1 BPM (Pane 1) or select row (2/4)"),
-            ("h/←   l/→", "Adjust field / select Accent pulse (2/4)"),
-            ("Enter / a / r", "Edit Meter/Grouping · cycle/reset Accents"),
-            ("K/J   [/]", "Tempo ±5 / ±0.1 BPM (global)"),
-            ("b / t", "Enter exact Tempo / Tap Tempo (2.5s reset)"),
-            ("m / R", "Mute audio / Reconnect audio device (Pane 4)"),
-            ("P / ? / q", "Pendulum arc / Help / Quit (Ctrl-C)"),
+        let rows: Vec<(String, &'static str)> = vec![
+            (play, "Play / Stop"),
+            (panes, "Focus Metronome / Rhythm / Sound pane"),
+            (
+                format!("{next_pane} / {}", km.primary_key(Action::PaneLeft)),
+                "Cycle or move between panes (C-h/j/k/l)",
+            ),
+            (
+                format!("{tempo_up}  {tempo_down}"),
+                "Tempo ±1 BPM (Pane 1) or select row (2/4)",
+            ),
+            (
+                "h/←  l/→".to_owned(),
+                "Adjust field / select Accent pulse (2/4)",
+            ),
+            (
+                "Enter / a / r".to_owned(),
+                "Edit Meter/Grouping · cycle/reset Accents",
+            ),
+            (format!("{coarse}  {fine}"), "Tempo ±5 / ±0.1 BPM (global)"),
+            (
+                format!("{bpm} / {tap}"),
+                "Enter exact Tempo / Tap Tempo (2.5s reset)",
+            ),
+            (
+                format!("{mute} / R"),
+                "Mute audio / Reconnect audio device (Pane 4)",
+            ),
+            (
+                format!("{pendulum} / {theme_key}"),
+                "Toggle Pendulum arc / Open Color Theme picker",
+            ),
+            (format!("{help} / {quit}"), "Help / Quit"),
         ];
         let mut out: Vec<Line<'static>> = rows
             .into_iter()
             .map(|(keys, desc)| {
                 Line::from(vec![
-                    Span::styled(format!(" {:<15}", keys), key_style),
+                    Span::styled(format!(" {:<16}", keys), key_style),
                     Span::styled(desc, text_style),
                 ])
             })
             .collect();
         out.push(Line::from(""));
         out.push(Line::from(Span::styled(
-            " Press ? or Esc to close",
+            format!(" Press {help} or Esc to close"),
             Style::default().fg(theme.text_muted),
         )));
         out
@@ -1164,10 +1346,20 @@ mod tests {
 
         // Compact help at minimum 40x12 fits all controls and close hint without clipping.
         let compact_help = render_to_string(&app, 40, 12);
-        assert!(compact_help.contains("Tap Tempo"));
+        assert!(compact_help.contains("Tap"));
         assert!(compact_help.contains("Mute"));
+        assert!(compact_help.contains("Theme"));
         assert!(compact_help.contains("Quit"));
         assert!(compact_help.contains("Esc to close"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE));
+        let picker_screen = render_to_string(&app, 80, 24);
+        assert!(picker_screen.contains("Color Theme"));
+        assert!(picker_screen.contains("gruvbox-dark"));
+        assert!(picker_screen.contains("tokyonight"));
+        assert!(picker_screen.contains("catppuccin-mocha"));
+        assert!(picker_screen.contains("high-contrast"));
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
@@ -1176,5 +1368,31 @@ mod tests {
         let input_screen = render_to_string(&app, 80, 24);
         assert!(input_screen.contains("Enter Tempo"));
         assert!(input_screen.contains("95█"));
+    }
+
+    #[test]
+    fn help_overlay_reflects_custom_keymap_overrides() {
+        use crate::config::KeySpec;
+        use crate::tui::app::TuiOptions;
+        use crate::tui::keymap::Keymap;
+        use std::collections::BTreeMap;
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("toggle_play".to_owned(), vec![KeySpec::parse("p").unwrap()]);
+        overrides.insert("toggle_help".to_owned(), vec![KeySpec::parse("H").unwrap()]);
+        let keymap = Keymap::from_config(&overrides);
+        let controller = PlaybackController::visual_only(Tempo::default(), Bar::four_four(), None);
+        let mut app = App::with_options(
+            controller,
+            TuiOptions {
+                keymap,
+                ..TuiOptions::default()
+            },
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE));
+        let help_screen = render_to_string(&app, 80, 24);
+        assert!(help_screen.contains("Press H or Esc to close"));
+        assert!(help_screen.contains(" p "));
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyEventKind};
 
-use crate::tui::app::App;
+use crate::tui::app::{App, TuiOptions};
 use crate::tui::backend::PlaybackController;
 use crate::tui::terminal::{TerminalGuard, install_panic_hook};
 
@@ -19,10 +19,10 @@ use crate::tui::terminal::{TerminalGuard, install_panic_hook};
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Launches the interactive TUI event loop and always restores terminal state on exit or panic.
-pub fn run_tui(controller: PlaybackController, initial_notice: Option<String>) -> io::Result<()> {
+pub fn run_tui(controller: PlaybackController, options: TuiOptions) -> io::Result<()> {
     install_panic_hook();
     let mut guard = TerminalGuard::enter()?;
-    let mut app = App::new(controller, initial_notice);
+    let mut app = App::with_options(controller, options);
     let mut last_tick = Instant::now();
 
     while !app.should_quit() {

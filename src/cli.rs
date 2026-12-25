@@ -71,6 +71,11 @@ pub struct Cli {
     #[arg(long, value_name = "PERCENT", value_parser = parse_volume)]
     pub subdivision_volume: Option<f32>,
 
+    /// Color theme name (built-in: default, gruvbox-dark, tokyonight, catppuccin-mocha,
+    /// high-contrast; or a custom theme from config.toml).
+    #[arg(long, value_name = "NAME")]
+    pub theme: Option<String>,
+
     /// Run without the interactive TUI (headless audio playback until Ctrl-C).
     #[arg(long)]
     pub headless: bool,
@@ -86,9 +91,17 @@ impl Cli {
         self.tempo.unwrap_or_default()
     }
 
-    /// Returns the requested Sound Kit name, defaulting to `woodblock`.
-    pub fn resolved_kit_name(&self) -> &str {
-        self.kit.as_deref().unwrap_or(BuiltinKit::Woodblock.id())
+    /// Returns the requested Sound Kit name, falling back to `config_default` and then `woodblock`.
+    pub fn resolved_kit_name<'a>(&'a self, config_default: Option<&'a str>) -> &'a str {
+        self.kit
+            .as_deref()
+            .or(config_default)
+            .unwrap_or(BuiltinKit::Woodblock.id())
+    }
+
+    /// Returns the requested audio output device, falling back to `config_default`.
+    pub fn resolved_device<'a>(&'a self, config_default: Option<&'a str>) -> Option<String> {
+        self.device.as_deref().or(config_default).map(str::to_owned)
     }
 
     /// Returns the resolved Master / Beat / Subdivision mix gains.
@@ -187,7 +200,12 @@ mod tests {
         assert!(cli.headless);
         assert_eq!(cli.resolved_tempo().bpm(), 120.0);
         assert_eq!(cli.resolved_bar().unwrap(), Bar::four_four());
-        assert_eq!(cli.resolved_kit_name(), "woodblock");
+        assert_eq!(cli.resolved_kit_name(None), "woodblock");
+        assert_eq!(cli.resolved_kit_name(Some("digital")), "digital");
+        assert_eq!(
+            cli.resolved_device(Some("USB Audio")).as_deref(),
+            Some("USB Audio")
+        );
         assert_eq!(cli.resolved_mix(), MixVolumes::default());
     }
 
@@ -267,8 +285,11 @@ mod tests {
             "50%",
         ])
         .unwrap();
-        assert_eq!(cli.resolved_kit_name(), "percussion");
-        assert_eq!(cli.device.as_deref(), Some("Built-in"));
+        assert_eq!(cli.resolved_kit_name(Some("digital")), "percussion");
+        assert_eq!(
+            cli.resolved_device(Some("Other")).as_deref(),
+            Some("Built-in")
+        );
         let mix = cli.resolved_mix();
         assert!((mix.master - 0.8).abs() < 1e-6);
         assert!((mix.beat - 1.0).abs() < 1e-6);
@@ -281,9 +302,18 @@ mod tests {
         let bad_vol = Cli::try_parse_from(["takt", "--volume", "250"]).unwrap_err();
         assert!(bad_vol.to_string().contains("out of range"));
 
-        let visual = Cli::try_parse_from(["takt", "--visual-only", "110", "3/4"]).unwrap();
+        let visual = Cli::try_parse_from([
+            "takt",
+            "--visual-only",
+            "--theme",
+            "gruvbox-dark",
+            "110",
+            "3/4",
+        ])
+        .unwrap();
         assert!(visual.visual_only);
         assert!(!visual.headless);
+        assert_eq!(visual.theme.as_deref(), Some("gruvbox-dark"));
         assert_eq!(visual.resolved_tempo().bpm(), 110.0);
 
         assert!(Cli::try_parse_from(["takt", "--headless", "--visual-only"]).is_err());

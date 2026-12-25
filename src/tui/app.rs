@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::config::builtin_themes;
 use crate::domain::{
     Bar, BeatUnit, Grouping, Meter, PlaybackSnapshot, Subdivision, Swing, TapTempo, Tempo,
 };
@@ -159,13 +160,44 @@ const COMMON_METERS: [(u8, u8); 14] = [
     (15, 16),
 ];
 
+/// Live Color Theme picker overlay state (`T` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePickerState {
+    pub selected: usize,
+    pub previous: usize,
+}
+
+/// Startup configuration passed into the TUI from `config.toml` and CLI flags.
+#[derive(Debug, Clone)]
+pub struct TuiOptions {
+    pub themes: Vec<Theme>,
+    pub active_theme_index: usize,
+    pub keymap: Keymap,
+    pub show_pendulum: bool,
+    pub initial_notice: Option<String>,
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        let themes: Vec<Theme> = builtin_themes().iter().map(Theme::from_palette).collect();
+        Self {
+            themes,
+            active_theme_index: 0,
+            keymap: Keymap::default(),
+            show_pendulum: true,
+            initial_notice: None,
+        }
+    }
+}
+
 /// Pure TUI application state and input handler.
 ///
 /// Decoupled from TTY I/O and wall-clock calls so every interaction can be tested
 /// deterministically with synthetic key events and `tick(Duration)` steps.
 pub struct App {
     controller: PlaybackController,
-    theme: Theme,
+    themes: Vec<Theme>,
+    active_theme_index: usize,
     keymap: Keymap,
     tap_tempo: TapTempo,
     elapsed: Duration,
@@ -175,6 +207,7 @@ pub struct App {
     sound_field: SoundField,
     show_pendulum: bool,
     show_help: bool,
+    theme_picker: Option<ThemePickerState>,
     text_input: Option<TextInputModal>,
     status_notice: Option<String>,
     should_quit: bool,
@@ -182,20 +215,39 @@ pub struct App {
 
 impl App {
     pub fn new(controller: PlaybackController, initial_notice: Option<String>) -> Self {
+        Self::with_options(
+            controller,
+            TuiOptions {
+                initial_notice,
+                ..TuiOptions::default()
+            },
+        )
+    }
+
+    pub fn with_options(controller: PlaybackController, mut options: TuiOptions) -> Self {
+        if options.themes.is_empty() {
+            options.themes.push(Theme::default());
+        }
+        let active_theme_index = options
+            .active_theme_index
+            .min(options.themes.len().saturating_sub(1));
+
         Self {
             controller,
-            theme: Theme::default(),
-            keymap: Keymap::default(),
+            themes: options.themes,
+            active_theme_index,
+            keymap: options.keymap,
             tap_tempo: TapTempo::new(),
             elapsed: Duration::ZERO,
             focused_pane: Pane::Metronome,
             rhythm_field: RhythmField::Meter,
             accent_cursor: 0,
             sound_field: SoundField::SoundKit,
-            show_pendulum: true,
+            show_pendulum: options.show_pendulum,
             show_help: false,
+            theme_picker: None,
             text_input: None,
-            status_notice: initial_notice,
+            status_notice: options.initial_notice,
             should_quit: false,
         }
     }
@@ -220,11 +272,18 @@ impl App {
             return;
         }
 
+        if self.theme_picker.is_some() {
+            self.handle_theme_picker_key(key);
+            return;
+        }
+
         if self.show_help {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('?') => self.show_help = false,
-                KeyCode::Char('q') => self.should_quit = true,
-                _ => {}
+            if key.code == KeyCode::Esc
+                || matches!(self.keymap.resolve(key), Some(Action::ToggleHelp))
+            {
+                self.show_help = false;
+            } else if matches!(self.keymap.resolve(key), Some(Action::Quit)) {
+                self.should_quit = true;
             }
             return;
         }
@@ -269,6 +328,13 @@ impl App {
                 }
                 Action::TogglePendulum => {
                     self.show_pendulum = !self.show_pendulum;
+                    return;
+                }
+                Action::OpenThemePicker => {
+                    self.theme_picker = Some(ThemePickerState {
+                        selected: self.active_theme_index,
+                        previous: self.active_theme_index,
+                    });
                     return;
                 }
                 Action::FocusMetronome => {
@@ -661,6 +727,45 @@ impl App {
         }
     }
 
+    fn handle_theme_picker_key(&mut self, key: KeyEvent) {
+        let Some(mut picker) = self.theme_picker else {
+            return;
+        };
+        let len = self.themes.len();
+        if len == 0 {
+            self.theme_picker = None;
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.active_theme_index = picker.previous.min(len - 1);
+                self.theme_picker = None;
+            }
+            KeyCode::Enter => {
+                self.active_theme_index = picker.selected.min(len - 1);
+                let name = self.themes[self.active_theme_index].name.clone();
+                self.status_notice = Some(format!("Theme: {name}"));
+                self.theme_picker = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                picker.selected = (picker.selected + 1) % len;
+                self.active_theme_index = picker.selected;
+                self.theme_picker = Some(picker);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.selected = (picker.selected + len - 1) % len;
+                self.active_theme_index = picker.selected;
+                self.theme_picker = Some(picker);
+            }
+            _ if matches!(self.keymap.resolve(key), Some(Action::OpenThemePicker)) => {
+                self.active_theme_index = picker.previous.min(len - 1);
+                self.theme_picker = None;
+            }
+            _ => {}
+        }
+    }
+
     fn adjust_tempo(&mut self, delta_bpm: f64) {
         let next = self.controller.tempo().adjusted(delta_bpm);
         self.controller.set_tempo(next);
@@ -679,7 +784,15 @@ impl App {
     }
 
     pub fn theme(&self) -> &Theme {
-        &self.theme
+        &self.themes[self.active_theme_index]
+    }
+
+    pub fn themes(&self) -> &[Theme] {
+        &self.themes
+    }
+
+    pub fn theme_picker(&self) -> Option<ThemePickerState> {
+        self.theme_picker
     }
 
     pub fn keymap(&self) -> &Keymap {
@@ -1008,5 +1121,29 @@ mod tests {
         assert_eq!(app.controller().bar().accent_at(0), Accent::Medium);
         app.handle_key(press(KeyCode::Char('r')));
         assert_eq!(app.controller().bar().accent_at(0), Accent::Strong);
+    }
+
+    #[test]
+    fn theme_picker_previews_live_applies_on_enter_and_reverts_on_esc() {
+        let mut app = visual_app();
+        assert_eq!(app.theme().name, "default");
+
+        // Open picker, preview gruvbox-dark, then cancel with Esc -> reverts to default.
+        app.handle_key(press(KeyCode::Char('T')));
+        assert!(app.theme_picker().is_some());
+        app.handle_key(press(KeyCode::Char('j')));
+        assert_eq!(app.theme().name, "gruvbox-dark");
+        app.handle_key(press(KeyCode::Esc));
+        assert!(app.theme_picker().is_none());
+        assert_eq!(app.theme().name, "default");
+
+        // Open again, move to tokyonight, confirm with Enter -> stays applied.
+        app.handle_key(press(KeyCode::Char('T')));
+        app.handle_key(press(KeyCode::Char('j')));
+        app.handle_key(press(KeyCode::Char('j')));
+        assert_eq!(app.theme().name, "tokyonight");
+        app.handle_key(press(KeyCode::Enter));
+        assert!(app.theme_picker().is_none());
+        assert_eq!(app.theme().name, "tokyonight");
     }
 }
