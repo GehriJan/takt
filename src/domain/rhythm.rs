@@ -66,6 +66,11 @@ pub enum DomainError {
 
     #[error("expected {expected} accents for this bar, got {actual}")]
     AccentCountMismatch { expected: u8, actual: usize },
+
+    #[error(
+        "invalid accent pattern '{0}': use digits 3 (Strong), 2 (Medium), 1 (Soft), or 0 (Mute)"
+    )]
+    AccentSyntax(String),
 }
 
 /// Playback speed in beats per minute (BPM), always measured relative to a [`BeatUnit`].

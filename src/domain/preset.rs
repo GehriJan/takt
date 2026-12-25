@@ -1,0 +1,178 @@
+use crate::domain::rhythm::{Accent, Bar, DomainError, Tempo};
+
+/// Mix balance captured by a [`Preset`] (`0.0..=2.0`, where `1.0` is `100%`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresetMix {
+    pub master: f32,
+    pub beat: f32,
+    pub subdivision: f32,
+}
+
+impl PresetMix {
+    pub const MIN_GAIN: f32 = 0.0;
+    pub const MAX_GAIN: f32 = 2.0;
+
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            master: self.master.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
+            beat: self.beat.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
+            subdivision: self.subdivision.clamp(Self::MIN_GAIN, Self::MAX_GAIN),
+        }
+    }
+}
+
+impl Default for PresetMix {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            beat: 1.0,
+            subdivision: 1.0,
+        }
+    }
+}
+
+/// Named, reusable metronome configuration capturing **Tempo**, **Beat Unit**, **Bar**
+/// structure, **Sound Kit**, and mix balance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    pub tempo: Tempo,
+    pub bar: Bar,
+    pub kit: Option<String>,
+    pub mix: PresetMix,
+}
+
+impl Preset {
+    pub fn new(name: impl Into<String>, tempo: Tempo, bar: Bar) -> Self {
+        Self {
+            name: name.into(),
+            tempo,
+            bar,
+            kit: None,
+            mix: PresetMix::default(),
+        }
+    }
+}
+
+/// Ordered sequence of [`Preset`]s stepped through during rehearsal or performance.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Setlist {
+    pub name: String,
+    pub presets: Vec<Preset>,
+}
+
+impl Setlist {
+    pub fn new(name: impl Into<String>, presets: Vec<Preset>) -> Self {
+        Self {
+            name: name.into(),
+            presets,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.presets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.presets.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Preset> {
+        self.presets.get(index)
+    }
+
+    /// Finds the index of the first [`Preset`] matching `name` (case-insensitive).
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        let query = name.trim();
+        self.presets
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(query))
+    }
+
+    /// Moves the [`Preset`] at `index` one slot earlier, returning its new index if moved.
+    pub fn move_up(&mut self, index: usize) -> Option<usize> {
+        if index == 0 || index >= self.presets.len() {
+            return None;
+        }
+        self.presets.swap(index, index - 1);
+        Some(index - 1)
+    }
+
+    /// Moves the [`Preset`] at `index` one slot later, returning its new index if moved.
+    pub fn move_down(&mut self, index: usize) -> Option<usize> {
+        if index + 1 >= self.presets.len() {
+            return None;
+        }
+        self.presets.swap(index, index + 1);
+        Some(index + 1)
+    }
+}
+
+/// Parses an accent digit pattern (`3` Strong, `2` Medium, `1` Soft, `0` Mute).
+pub fn parse_accent_pattern(raw: &str) -> Result<Vec<Accent>, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::AccentSyntax(raw.to_owned()));
+    }
+    trimmed
+        .chars()
+        .map(|c| match c {
+            '3' => Ok(Accent::Strong),
+            '2' => Ok(Accent::Medium),
+            '1' => Ok(Accent::Soft),
+            '0' => Ok(Accent::Mute),
+            _ => Err(DomainError::AccentSyntax(raw.to_owned())),
+        })
+        .collect()
+}
+
+/// Encodes a slice of [`Accent`]s as a compact digit string (`3` Strong .. `0` Mute).
+pub fn format_accent_pattern(accents: &[Accent]) -> String {
+    accents
+        .iter()
+        .map(|a| match a {
+            Accent::Strong => '3',
+            Accent::Medium => '2',
+            Accent::Soft => '1',
+            Accent::Mute => '0',
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_pattern_roundtrips_and_rejects_invalid_chars() {
+        let parsed = parse_accent_pattern("3210").unwrap();
+        assert_eq!(
+            parsed,
+            [Accent::Strong, Accent::Medium, Accent::Soft, Accent::Mute]
+        );
+        assert_eq!(format_accent_pattern(&parsed), "3210");
+        assert!(parse_accent_pattern("").is_err());
+        assert!(parse_accent_pattern("3410").is_err());
+    }
+
+    #[test]
+    fn setlist_reordering_and_lookup_work_cleanly() {
+        let mut list = Setlist::new(
+            "Friday Gig",
+            vec![
+                Preset::new("Opener", Tempo::default(), Bar::four_four()),
+                Preset::new("Ballad", Tempo::new(72.0).unwrap(), Bar::four_four()),
+                Preset::new("Encore", Tempo::new(150.0).unwrap(), Bar::four_four()),
+            ],
+        );
+
+        assert_eq!(list.index_of("ballad"), Some(1));
+        assert_eq!(list.move_up(0), None);
+        assert_eq!(list.move_up(1), Some(0));
+        assert_eq!(list.presets[0].name, "Ballad");
+        assert_eq!(list.move_down(2), None);
+        assert_eq!(list.move_down(0), Some(1));
+        assert_eq!(list.presets[1].name, "Ballad");
+    }
+}
