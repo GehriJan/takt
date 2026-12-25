@@ -283,10 +283,7 @@ impl PlaybackController {
             self.pending = Some(pending);
             match &mut self.driver {
                 Driver::Audio { engine, .. } => {
-                    if same_len {
-                        engine.set_accent(pulse_index, accent);
-                    }
-                    engine.change_bar(bar, tempo);
+                    engine.set_accent_preserving_pending(pulse_index, accent);
                 }
                 Driver::Visual(clock) => {
                     if same_len {

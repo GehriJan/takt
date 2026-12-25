@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -12,7 +12,8 @@ use crate::audio::mixer::{MixVolumes, VoicePool};
 use crate::domain::{Accent, Bar, PlaybackSnapshot, ScheduledPulse, Scheduler, Tempo};
 
 const COMMAND_QUEUE_CAPACITY: usize = 64;
-const RENDER_CHUNK_FRAMES: usize = 512;
+const RENDER_CHUNK_FRAMES: usize = 128;
+const LOW_RATE_CHUNK_FRAMES: usize = 16;
 const MAX_CHUNK_EVENTS: usize = 64;
 
 /// Commands sent from the control/UI thread to the real-time audio callback.
@@ -43,6 +44,7 @@ pub enum AudioCommand {
         tempo: Option<Tempo>,
         kit: Option<SoundKit>,
         mix: Option<MixVolumes>,
+        generation: u64,
     },
     /// Swaps the active **Sound Kit** immediately for subsequent pulses.
     SetKit(SoundKit),
@@ -110,6 +112,9 @@ pub enum AudioError {
     #[error("unsupported audio sample format: {0:?}")]
     UnsupportedSampleFormat(cpal::SampleFormat),
 
+    #[error("audio output device reported an invalid sample rate of 0 Hz")]
+    InvalidSampleRate,
+
     #[error("failed to build audio output stream: {0}")]
     BuildStream(#[from] cpal::BuildStreamError),
 
@@ -136,19 +141,32 @@ pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, AudioError> {
 }
 
 /// Lock-free atomic state published by the audio callback for UI/control observers.
+///
+/// Uses a wait-free-writer seqlock (`seq`) so multi-field [`PlaybackSnapshot`] reads
+/// never observe torn cross-field combinations across a Bar boundary.
 #[derive(Debug, Default)]
 pub struct AtomicPlaybackState {
+    seq: AtomicU64,
     playing: AtomicBool,
     bar_index: AtomicU64,
     pulse_index: AtomicU8,
     bar_phase_bits: AtomicU64,
     pulse_phase_bits: AtomicU64,
     change_pending: AtomicBool,
+    applied_generation: AtomicU64,
     stream_errored: AtomicBool,
 }
 
 impl AtomicPlaybackState {
     pub fn store_snapshot(&self, snap: PlaybackSnapshot) {
+        let generation = self.applied_generation.load(Ordering::Relaxed);
+        self.store_state(snap, generation);
+    }
+
+    pub fn store_state(&self, snap: PlaybackSnapshot, applied_generation: u64) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::SeqCst);
         self.playing.store(snap.playing, Ordering::Relaxed);
         self.bar_index.store(snap.bar_index, Ordering::Relaxed);
         self.pulse_index.store(snap.pulse_index, Ordering::Relaxed);
@@ -158,17 +176,42 @@ impl AtomicPlaybackState {
             .store(snap.pulse_phase.to_bits(), Ordering::Relaxed);
         self.change_pending
             .store(snap.change_pending, Ordering::Relaxed);
+        self.applied_generation
+            .store(applied_generation, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn load_state(&self) -> (PlaybackSnapshot, u64) {
+        loop {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snap = PlaybackSnapshot {
+                playing: self.playing.load(Ordering::Relaxed),
+                bar_index: self.bar_index.load(Ordering::Relaxed),
+                pulse_index: self.pulse_index.load(Ordering::Relaxed),
+                bar_phase: f64::from_bits(self.bar_phase_bits.load(Ordering::Relaxed)),
+                pulse_phase: f64::from_bits(self.pulse_phase_bits.load(Ordering::Relaxed)),
+                change_pending: self.change_pending.load(Ordering::Relaxed),
+            };
+            let applied_generation = self.applied_generation.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return (snap, applied_generation);
+            }
+            std::hint::spin_loop();
+        }
     }
 
     pub fn load_snapshot(&self) -> PlaybackSnapshot {
-        PlaybackSnapshot {
-            playing: self.playing.load(Ordering::Relaxed),
-            bar_index: self.bar_index.load(Ordering::Relaxed),
-            pulse_index: self.pulse_index.load(Ordering::Relaxed),
-            bar_phase: f64::from_bits(self.bar_phase_bits.load(Ordering::Relaxed)),
-            pulse_phase: f64::from_bits(self.pulse_phase_bits.load(Ordering::Relaxed)),
-            change_pending: self.change_pending.load(Ordering::Relaxed),
-        }
+        self.load_state().0
+    }
+
+    pub fn applied_generation(&self) -> u64 {
+        self.load_state().1
     }
 
     pub fn mark_stream_error(&self) {
@@ -180,6 +223,17 @@ impl AtomicPlaybackState {
     }
 }
 
+/// Initial playback settings used to construct an [`AudioProcessor`].
+#[derive(Debug, Clone)]
+pub struct AudioProcessorConfig {
+    pub sample_rate: u32,
+    pub tempo: Tempo,
+    pub bar: Bar,
+    pub kit: SoundKit,
+    pub mix: MixVolumes,
+    pub muted: bool,
+}
+
 /// Real-time audio processor executed strictly inside the audio callback thread.
 ///
 /// Owns the master sample-clock [`Scheduler`], the pre-allocated [`VoicePool`], and
@@ -189,6 +243,8 @@ pub struct AudioProcessor {
     mixer: VoicePool,
     pending_kit: Option<SoundKit>,
     pending_mix: Option<MixVolumes>,
+    pending_generation: u64,
+    applied_generation: u64,
     commands: Consumer<AudioCommand>,
     state: Arc<AtomicPlaybackState>,
 }
@@ -201,31 +257,36 @@ impl AudioProcessor {
         commands: Consumer<AudioCommand>,
         state: Arc<AtomicPlaybackState>,
     ) -> Self {
-        Self::with_kit_and_mix(
-            sample_rate,
-            tempo,
-            bar,
-            SoundKit::default(),
-            MixVolumes::default(),
+        Self::from_config(
+            AudioProcessorConfig {
+                sample_rate,
+                tempo,
+                bar,
+                kit: SoundKit::default(),
+                mix: MixVolumes::default(),
+                muted: false,
+            },
             commands,
             state,
         )
     }
 
-    pub fn with_kit_and_mix(
-        sample_rate: u32,
-        tempo: Tempo,
-        bar: Bar,
-        kit: SoundKit,
-        mix: MixVolumes,
+    pub fn from_config(
+        cfg: AudioProcessorConfig,
         commands: Consumer<AudioCommand>,
         state: Arc<AtomicPlaybackState>,
     ) -> Self {
+        let mut mixer = VoicePool::with_kit_and_mix(cfg.sample_rate, cfg.kit, cfg.mix);
+        if cfg.muted {
+            mixer.set_muted(true);
+        }
         Self {
-            scheduler: Scheduler::new(sample_rate, tempo, bar),
-            mixer: VoicePool::with_kit_and_mix(sample_rate, kit, mix),
+            scheduler: Scheduler::new(cfg.sample_rate, cfg.tempo, cfg.bar),
+            mixer,
             pending_kit: None,
             pending_mix: None,
+            pending_generation: 0,
+            applied_generation: 0,
             commands,
             state,
         }
@@ -240,6 +301,7 @@ impl AudioProcessor {
             self.mixer.set_beat_gain(mix.beat);
             self.mixer.set_subdivision_gain(mix.subdivision);
         }
+        self.applied_generation = self.applied_generation.max(self.pending_generation);
     }
 
     fn drain_commands(&mut self) {
@@ -264,10 +326,12 @@ impl AudioProcessor {
                     tempo,
                     kit,
                     mix,
+                    generation,
                 } => {
                     self.scheduler.change_bar(bar, tempo);
                     self.pending_kit = kit;
                     self.pending_mix = mix;
+                    self.pending_generation = generation;
                     if !self.scheduler.is_playing() {
                         self.apply_pending_audio();
                     }
@@ -289,10 +353,15 @@ impl AudioProcessor {
 
         let channels = channels.max(1);
         let total_frames = output.len() / channels;
+        let max_chunk = if self.scheduler.sample_rate() >= 8_000 {
+            RENDER_CHUNK_FRAMES
+        } else {
+            LOW_RATE_CHUNK_FRAMES
+        };
 
         let mut frame_cursor = 0usize;
         while frame_cursor < total_frames {
-            let chunk_frames = (total_frames - frame_cursor).min(RENDER_CHUNK_FRAMES);
+            let chunk_frames = (total_frames - frame_cursor).min(max_chunk);
 
             let mut events = [ScheduledPulse {
                 frame_offset: 0,
@@ -303,11 +372,14 @@ impl AudioProcessor {
                 applied_pending: false,
             }; MAX_CHUNK_EVENTS];
             let mut event_count = 0usize;
+            let mut overflow_applied_pending = false;
 
             self.scheduler.advance_block(chunk_frames, |ev| {
                 if event_count < MAX_CHUNK_EVENTS {
                     events[event_count] = ev;
                     event_count += 1;
+                } else {
+                    overflow_applied_pending |= ev.applied_pending;
                 }
             });
 
@@ -329,11 +401,25 @@ impl AudioProcessor {
                 }
             }
 
+            if overflow_applied_pending {
+                self.apply_pending_audio();
+            }
+
             frame_cursor += chunk_frames;
         }
 
-        self.state.store_snapshot(self.scheduler.snapshot());
+        self.state
+            .store_state(self.scheduler.snapshot(), self.applied_generation);
     }
+}
+
+#[derive(Debug, Clone)]
+struct PendingBarUpdate {
+    bar: Bar,
+    tempo: Option<Tempo>,
+    kit: Option<SoundKit>,
+    mix: Option<MixVolumes>,
+    generation: u64,
 }
 
 /// Live `cpal` audio output handle controlled lock-free from the UI or CLI thread.
@@ -348,7 +434,6 @@ pub struct AudioEngine {
     device_query: Option<String>,
     active_device_name: String,
     config_dir: Option<PathBuf>,
-    kit_name: String,
     active_kit: SoundKit,
     /// Control-thread references to custom kits sent to the audio thread so the callback
     /// never drops the final `Arc` (zero real-time deallocations).
@@ -356,6 +441,8 @@ pub struct AudioEngine {
     tempo: Tempo,
     bar: Bar,
     mix: MixVolumes,
+    pending: Option<PendingBarUpdate>,
+    next_change_generation: u64,
     muted: bool,
     playing: bool,
 }
@@ -371,85 +458,124 @@ impl AudioEngine {
     /// Opens an audio output stream according to `cfg`, loading and resampling any custom
     /// **Sound Kit** off the audio thread before starting the stream.
     pub fn open(cfg: EngineConfig) -> Result<Self, AudioError> {
-        let (device, active_device_name) = resolve_output_device(cfg.device_name.as_deref())?;
-        let supported_config = device.default_output_config()?;
-        let sample_format = supported_config.sample_format();
-        let stream_config: cpal::StreamConfig = supported_config.into();
-        let sample_rate = stream_config.sample_rate.0;
-        let channels = usize::from(stream_config.channels);
-
-        let kit = load_kit(&cfg.kit_name, sample_rate, cfg.config_dir.as_deref())?;
+        let resolved = resolve_stream_target(cfg.device_name.as_deref())?;
+        let kit = load_kit(
+            &cfg.kit_name,
+            resolved.sample_rate,
+            cfg.config_dir.as_deref(),
+        )?;
         let mix = cfg.mix.clamped();
         let mut retained_kits = Vec::new();
         if let Some(data) = kit.custom_data() {
             retained_kits.push(Arc::clone(data));
         }
 
-        let (producer, consumer) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
-        let state = Arc::new(AtomicPlaybackState::default());
-        let processor = AudioProcessor::with_kit_and_mix(
-            sample_rate,
-            cfg.tempo,
-            cfg.bar,
-            kit.clone(),
-            mix,
-            consumer,
-            Arc::clone(&state),
-        );
-        let stream = open_cpal_stream(
-            &device,
-            &stream_config,
-            sample_format,
-            channels,
-            processor,
-            Arc::clone(&state),
+        let (stream, producer, state) = start_stream_session(
+            &resolved,
+            AudioProcessorConfig {
+                sample_rate: resolved.sample_rate,
+                tempo: cfg.tempo,
+                bar: cfg.bar,
+                kit: kit.clone(),
+                mix,
+                muted: false,
+            },
+            false,
         )?;
 
         Ok(Self {
             stream: Some(stream),
             commands: producer,
             state,
-            sample_rate,
+            sample_rate: resolved.sample_rate,
             device_query: cfg.device_name,
-            active_device_name,
+            active_device_name: resolved.device_name,
             config_dir: cfg.config_dir,
-            kit_name: cfg.kit_name,
             active_kit: kit,
             retained_kits,
             tempo: cfg.tempo,
             bar: cfg.bar,
             mix,
+            pending: None,
+            next_change_generation: 0,
             muted: false,
             playing: false,
         })
     }
 
-    pub fn send(&mut self, command: AudioCommand) -> bool {
+    fn sync_pending(&mut self) {
+        let applied = self.state.applied_generation();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| applied >= pending.generation)
+            && let Some(pending) = self.pending.take()
+        {
+            self.apply_pending_update_locally(pending);
+        }
+    }
+
+    fn apply_pending_update_locally(&mut self, pending: PendingBarUpdate) {
+        self.bar = pending.bar;
+        if let Some(tempo) = pending.tempo {
+            self.tempo = tempo;
+        }
+        if let Some(kit) = pending.kit {
+            self.active_kit = kit;
+        }
+        if let Some(mix) = pending.mix {
+            self.mix = mix;
+        }
+    }
+
+    fn retain_custom_kit(&mut self, kit: &SoundKit) {
+        if let Some(data) = kit.custom_data()
+            && !self
+                .retained_kits
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, data))
+        {
+            self.retained_kits.push(Arc::clone(data));
+        }
+    }
+
+    fn send(&mut self, command: AudioCommand) -> bool {
         self.reclaim_retired_kits();
         self.commands.push(command).is_ok()
     }
 
     pub fn start(&mut self) -> bool {
+        self.sync_pending();
+        if let Some(pending) = self.pending.take() {
+            self.apply_pending_update_locally(pending);
+        }
         self.playing = true;
         self.send(AudioCommand::Start)
     }
 
     pub fn stop(&mut self) -> bool {
+        self.sync_pending();
+        if let Some(pending) = self.pending.take() {
+            self.apply_pending_update_locally(pending);
+        }
         self.playing = false;
         self.send(AudioCommand::Stop)
     }
 
     pub fn set_tempo(&mut self, tempo: Tempo) -> bool {
+        self.sync_pending();
         self.tempo = tempo;
         self.send(AudioCommand::SetTempo(tempo))
     }
 
     pub fn set_muted(&mut self, muted: bool) -> bool {
+        self.sync_pending();
         self.muted = muted;
         self.send(AudioCommand::SetMuted(muted))
     }
 
     pub fn set_accent(&mut self, pulse_index: u8, accent: Accent) -> bool {
+        self.sync_pending();
         self.bar.set_accent(pulse_index, accent);
         self.send(AudioCommand::SetAccent {
             pulse_index,
@@ -457,17 +583,62 @@ impl AudioEngine {
         })
     }
 
+    /// Updates a pulse's [`Accent`] while preserving any queued next-Bar **Preset**'s
+    /// **Tempo**, **Sound Kit**, and mix balance.
+    pub fn set_accent_preserving_pending(&mut self, pulse_index: u8, accent: Accent) -> bool {
+        self.sync_pending();
+        if let Some(mut pending) = self.pending.take() {
+            pending.bar.set_accent(pulse_index, accent);
+            let same_len = pending.bar.pulse_count() == self.bar.pulse_count();
+            if same_len {
+                self.bar.set_accent(pulse_index, accent);
+                self.send(AudioCommand::SetAccent {
+                    pulse_index,
+                    accent,
+                });
+            }
+            self.next_change_generation += 1;
+            let generation = self.next_change_generation;
+            pending.generation = generation;
+            let cmd = AudioCommand::ChangeBar {
+                bar: pending.bar,
+                tempo: pending.tempo,
+                kit: pending.kit.clone(),
+                mix: pending.mix,
+                generation,
+            };
+            self.pending = Some(pending);
+            return self.send(cmd);
+        }
+        self.set_accent(pulse_index, accent)
+    }
+
     /// See [`AudioCommand::ChangeBar`].
     pub fn change_bar(&mut self, bar: Bar, tempo: Option<Tempo>) -> bool {
-        self.bar = bar;
-        if let Some(t) = tempo {
-            self.tempo = t;
+        self.sync_pending();
+        self.next_change_generation += 1;
+        let generation = self.next_change_generation;
+        if !self.playing {
+            self.bar = bar;
+            if let Some(t) = tempo {
+                self.tempo = t;
+            }
+            self.pending = None;
+        } else {
+            self.pending = Some(PendingBarUpdate {
+                bar,
+                tempo,
+                kit: None,
+                mix: None,
+                generation,
+            });
         }
         self.send(AudioCommand::ChangeBar {
             bar,
             tempo,
             kit: None,
             mix: None,
+            generation,
         })
     }
 
@@ -483,71 +654,103 @@ impl AudioEngine {
         kit_name: Option<&str>,
         mix: MixVolumes,
     ) -> Result<Option<SoundKit>, AudioError> {
+        self.sync_pending();
         let clamped_mix = mix.clamped();
         let loaded_kit = match kit_name {
-            Some(name) if !name.eq_ignore_ascii_case(&self.kit_name) => {
-                let kit = load_kit(name, self.sample_rate, self.config_dir.as_deref())?;
-                if let Some(data) = kit.custom_data() {
-                    self.retained_kits.push(Arc::clone(data));
-                }
-                self.kit_name = kit.id().to_owned();
-                self.active_kit = kit.clone();
+            Some(name) if !name.eq_ignore_ascii_case(self.active_kit.id()) => {
+                let kit = if let Some(existing) = self
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.kit.as_ref())
+                    .filter(|k| k.id().eq_ignore_ascii_case(name))
+                {
+                    existing.clone()
+                } else {
+                    load_kit(name, self.sample_rate, self.config_dir.as_deref())?
+                };
+                self.retain_custom_kit(&kit);
                 Some(kit)
             }
             _ => None,
         };
 
-        self.bar = bar;
-        self.tempo = tempo;
-        self.mix = clamped_mix;
+        self.next_change_generation += 1;
+        let generation = self.next_change_generation;
+        if !self.playing {
+            self.bar = bar;
+            self.tempo = tempo;
+            self.mix = clamped_mix;
+            if let Some(kit) = &loaded_kit {
+                self.active_kit = kit.clone();
+            }
+            self.pending = None;
+        } else {
+            self.pending = Some(PendingBarUpdate {
+                bar,
+                tempo: Some(tempo),
+                kit: loaded_kit.clone(),
+                mix: Some(clamped_mix),
+                generation,
+            });
+        }
         self.send(AudioCommand::ChangeBar {
             bar,
             tempo: Some(tempo),
             kit: loaded_kit.clone(),
             mix: Some(clamped_mix),
+            generation,
         });
         Ok(loaded_kit)
     }
 
     pub fn set_master_gain(&mut self, gain: f32) -> bool {
-        self.mix.master = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.sync_pending();
+        self.mix.master = MixVolumes::clamp_gain(gain);
         self.send(AudioCommand::SetMasterGain(self.mix.master))
     }
 
     pub fn set_beat_gain(&mut self, gain: f32) -> bool {
-        self.mix.beat = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.sync_pending();
+        self.mix.beat = MixVolumes::clamp_gain(gain);
         self.send(AudioCommand::SetBeatGain(self.mix.beat))
     }
 
     pub fn set_subdivision_gain(&mut self, gain: f32) -> bool {
-        self.mix.subdivision = gain.clamp(MixVolumes::MIN_GAIN, MixVolumes::MAX_GAIN);
+        self.sync_pending();
+        self.mix.subdivision = MixVolumes::clamp_gain(gain);
         self.send(AudioCommand::SetSubdivisionGain(self.mix.subdivision))
     }
 
     /// Loads a built-in or custom **Sound Kit** off the audio thread and swaps it
     /// atomically into playback.
     pub fn load_and_set_kit(&mut self, name: &str) -> Result<(), AudioError> {
+        self.sync_pending();
         let kit = load_kit(name, self.sample_rate, self.config_dir.as_deref())?;
-        self.kit_name = name.to_owned();
         self.set_kit(kit);
         Ok(())
     }
 
     /// Swaps an already-loaded [`SoundKit`] into playback without real-time allocations.
     pub fn set_kit(&mut self, kit: SoundKit) -> bool {
-        if let Some(data) = kit.custom_data() {
-            self.retained_kits.push(Arc::clone(data));
-        }
+        self.sync_pending();
+        self.retain_custom_kit(&kit);
         self.active_kit = kit.clone();
         self.send(AudioCommand::SetKit(kit))
     }
 
     /// Frees custom sample kits that are no longer referenced by the audio thread.
     pub fn reclaim_retired_kits(&mut self) {
+        self.sync_pending();
         let active_ptr = self.active_kit.custom_data().map(Arc::as_ptr);
+        let pending_ptr = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.kit.as_ref())
+            .and_then(SoundKit::custom_data)
+            .map(Arc::as_ptr);
         self.retained_kits.retain(|kit| {
-            let is_active = active_ptr == Some(Arc::as_ptr(kit));
-            is_active || Arc::strong_count(kit) > 1
+            let ptr = Arc::as_ptr(kit);
+            active_ptr == Some(ptr) || pending_ptr == Some(ptr) || Arc::strong_count(kit) > 1
         });
     }
 
@@ -563,60 +766,71 @@ impl AudioEngine {
     /// Attempts to reopen the audio stream after a disconnect, preserving Tempo, Bar,
     /// Sound Kit, mix balance, and playback state.
     ///
-    /// On failure, the engine stays alive in [`AudioStatus::Disconnected`] without crashing.
+    /// On failure, the engine stays alive in [`AudioStatus::Disconnected`] without crashing
+    /// and without corrupting its committed kit or sample-rate metadata.
     pub fn reconnect(&mut self) -> Result<(), AudioError> {
         // Drop any dead stream first so its callback stops cleanly.
+        self.sync_pending();
         self.stream = None;
         self.reclaim_retired_kits();
 
-        let (device, active_device_name) = resolve_output_device(self.device_query.as_deref())?;
-        let supported_config = device.default_output_config()?;
-        let sample_format = supported_config.sample_format();
-        let stream_config: cpal::StreamConfig = supported_config.into();
-        let new_sample_rate = stream_config.sample_rate.0;
-        let channels = usize::from(stream_config.channels);
+        let resolved = resolve_stream_target(self.device_query.as_deref())?;
+
+        // Build target state without mutating `self` until stream open succeeds.
+        let mut target_bar = self.bar;
+        let mut target_tempo = self.tempo;
+        let mut target_mix = self.mix;
+        let mut target_kit = self.active_kit.clone();
+        if let Some(pending) = &self.pending {
+            target_bar = pending.bar;
+            if let Some(t) = pending.tempo {
+                target_tempo = t;
+            }
+            if let Some(kit) = &pending.kit {
+                target_kit = kit.clone();
+            }
+            if let Some(mix) = pending.mix {
+                target_mix = mix;
+            }
+        }
 
         // If the reconnected device uses a different sample rate, resample custom kits off-thread.
-        if new_sample_rate != self.sample_rate && self.active_kit.custom_data().is_some() {
-            let reloaded = load_kit(&self.kit_name, new_sample_rate, self.config_dir.as_deref())?;
-            if let Some(data) = reloaded.custom_data() {
-                self.retained_kits.push(Arc::clone(data));
-            }
-            self.active_kit = reloaded;
+        if let Some(data) = target_kit.custom_data()
+            && data.sample_rate != resolved.sample_rate
+        {
+            target_kit = load_kit(
+                target_kit.id(),
+                resolved.sample_rate,
+                self.config_dir.as_deref(),
+            )
+            .unwrap_or_else(|_| SoundKit::Custom(Arc::new(data.resampled(resolved.sample_rate))));
         }
 
-        let (mut producer, consumer) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
-        let state = Arc::new(AtomicPlaybackState::default());
-        let mut processor = AudioProcessor::with_kit_and_mix(
-            new_sample_rate,
-            self.tempo,
-            self.bar,
-            self.active_kit.clone(),
-            self.mix,
-            consumer,
-            Arc::clone(&state),
-        );
-        if self.muted {
-            processor.mixer.set_muted(true);
-        }
-        if self.playing {
-            let _ = producer.push(AudioCommand::Start);
-        }
-
-        let stream = open_cpal_stream(
-            &device,
-            &stream_config,
-            sample_format,
-            channels,
-            processor,
-            Arc::clone(&state),
+        let (stream, producer, state) = start_stream_session(
+            &resolved,
+            AudioProcessorConfig {
+                sample_rate: resolved.sample_rate,
+                tempo: target_tempo,
+                bar: target_bar,
+                kit: target_kit.clone(),
+                mix: target_mix,
+                muted: self.muted,
+            },
+            self.playing,
         )?;
 
+        self.retain_custom_kit(&target_kit);
         self.stream = Some(stream);
         self.commands = producer;
         self.state = state;
-        self.sample_rate = new_sample_rate;
-        self.active_device_name = active_device_name;
+        self.sample_rate = resolved.sample_rate;
+        self.active_device_name = resolved.device_name;
+        self.bar = target_bar;
+        self.tempo = target_tempo;
+        self.mix = target_mix;
+        self.active_kit = target_kit;
+        self.pending = None;
+        self.reclaim_retired_kits();
         Ok(())
     }
 
@@ -639,6 +853,64 @@ impl AudioEngine {
     pub fn active_kit(&self) -> &SoundKit {
         &self.active_kit
     }
+}
+
+struct ResolvedStreamTarget {
+    device: cpal::Device,
+    device_name: String,
+    stream_config: cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    sample_rate: u32,
+    channels: usize,
+}
+
+fn resolve_stream_target(device_query: Option<&str>) -> Result<ResolvedStreamTarget, AudioError> {
+    let (device, device_name) = resolve_output_device(device_query)?;
+    let supported_config = device.default_output_config()?;
+    let sample_format = supported_config.sample_format();
+    let stream_config: cpal::StreamConfig = supported_config.into();
+    let sample_rate = stream_config.sample_rate.0;
+    if sample_rate == 0 {
+        return Err(AudioError::InvalidSampleRate);
+    }
+    let channels = usize::from(stream_config.channels);
+    Ok(ResolvedStreamTarget {
+        device,
+        device_name,
+        stream_config,
+        sample_format,
+        sample_rate,
+        channels,
+    })
+}
+
+fn start_stream_session(
+    target: &ResolvedStreamTarget,
+    processor_cfg: AudioProcessorConfig,
+    auto_start: bool,
+) -> Result<
+    (
+        cpal::Stream,
+        Producer<AudioCommand>,
+        Arc<AtomicPlaybackState>,
+    ),
+    AudioError,
+> {
+    let (mut producer, consumer) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
+    let state = Arc::new(AtomicPlaybackState::default());
+    let processor = AudioProcessor::from_config(processor_cfg, consumer, Arc::clone(&state));
+    if auto_start {
+        let _ = producer.push(AudioCommand::Start);
+    }
+    let stream = open_cpal_stream(
+        &target.device,
+        &target.stream_config,
+        target.sample_format,
+        target.channels,
+        processor,
+        Arc::clone(&state),
+    )?;
+    Ok((stream, producer, state))
 }
 
 fn resolve_output_device(query: Option<&str>) -> Result<(cpal::Device, String), AudioError> {
@@ -714,11 +986,26 @@ fn open_cpal_stream(
         cpal::SampleFormat::F32 => {
             build_stream::<f32>(device, config, channels, processor, err_state)?
         }
+        cpal::SampleFormat::F64 => {
+            build_stream::<f64>(device, config, channels, processor, err_state)?
+        }
+        cpal::SampleFormat::I32 => {
+            build_stream::<i32>(device, config, channels, processor, err_state)?
+        }
+        cpal::SampleFormat::U32 => {
+            build_stream::<u32>(device, config, channels, processor, err_state)?
+        }
         cpal::SampleFormat::I16 => {
             build_stream::<i16>(device, config, channels, processor, err_state)?
         }
         cpal::SampleFormat::U16 => {
             build_stream::<u16>(device, config, channels, processor, err_state)?
+        }
+        cpal::SampleFormat::I8 => {
+            build_stream::<i8>(device, config, channels, processor, err_state)?
+        }
+        cpal::SampleFormat::U8 => {
+            build_stream::<u8>(device, config, channels, processor, err_state)?
         }
         other => return Err(AudioError::UnsupportedSampleFormat(other)),
     };
@@ -846,6 +1133,7 @@ mod tests {
                 beat: 1.0,
                 subdivision: 1.0,
             }),
+            generation: 1,
         })
         .unwrap();
         proc.render_interleaved(&mut buf, 1);
@@ -969,5 +1257,302 @@ mod tests {
         assert!(!state.has_stream_error());
         state.mark_stream_error();
         assert!(state.has_stream_error());
+    }
+
+    fn new_engine_processor_pair(
+        sample_rate: u32,
+        tempo: Tempo,
+        bar: Bar,
+    ) -> (AudioEngine, AudioProcessor) {
+        let (producer, consumer) = RingBuffer::<AudioCommand>::new(COMMAND_QUEUE_CAPACITY);
+        let state = Arc::new(AtomicPlaybackState::default());
+        let kit = SoundKit::default();
+        let mix = MixVolumes::default();
+        let processor = AudioProcessor::from_config(
+            AudioProcessorConfig {
+                sample_rate,
+                tempo,
+                bar,
+                kit: kit.clone(),
+                mix,
+                muted: false,
+            },
+            consumer,
+            Arc::clone(&state),
+        );
+        let engine = AudioEngine {
+            stream: None,
+            commands: producer,
+            state,
+            sample_rate,
+            device_query: None,
+            active_device_name: "Test".to_owned(),
+            config_dir: None,
+            active_kit: kit,
+            retained_kits: Vec::new(),
+            tempo,
+            bar,
+            mix,
+            pending: None,
+            next_change_generation: 0,
+            muted: false,
+            playing: false,
+        };
+        (engine, processor)
+    }
+
+    #[test]
+    fn seqlock_prevents_torn_snapshots_under_concurrent_updates() {
+        let state = Arc::new(AtomicPlaybackState::default());
+        let writer_state = Arc::clone(&state);
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+
+        let writer = std::thread::spawn(move || {
+            for i in 0..20_000u64 {
+                let snap = if i % 2 == 0 {
+                    PlaybackSnapshot {
+                        playing: true,
+                        bar_index: 10,
+                        pulse_index: 0,
+                        bar_phase: 0.125,
+                        pulse_phase: 0.25,
+                        change_pending: true,
+                    }
+                } else {
+                    PlaybackSnapshot {
+                        playing: true,
+                        bar_index: 11,
+                        pulse_index: 3,
+                        bar_phase: 0.875,
+                        pulse_phase: 0.75,
+                        change_pending: false,
+                    }
+                };
+                writer_state.store_state(snap, i % 2);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        while !done.load(Ordering::Acquire) {
+            let (snap, applied_gen) = state.load_state();
+            if snap.playing {
+                if snap.bar_index == 10 {
+                    assert_eq!(snap.pulse_index, 0);
+                    assert_eq!(snap.bar_phase, 0.125);
+                    assert_eq!(snap.pulse_phase, 0.25);
+                    assert!(snap.change_pending);
+                    assert_eq!(applied_gen, 0);
+                } else {
+                    assert_eq!(snap.bar_index, 11);
+                    assert_eq!(snap.pulse_index, 3);
+                    assert_eq!(snap.bar_phase, 0.875);
+                    assert_eq!(snap.pulse_phase, 0.75);
+                    assert!(!snap.change_pending);
+                    assert_eq!(applied_gen, 1);
+                }
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn low_sample_rate_high_density_preserves_applied_pending_kit_and_mix() {
+        use crate::domain::BeatUnit;
+
+        // Worst-case pulse density at 8 kHz: 400 BPM, Whole beat unit, 4/32 meter, 8x subdivision
+        // (~1,707 pulses/sec -> ~4.69 frames/pulse).
+        let bar = Bar::new("4/32".parse().unwrap())
+            .with_beat_unit(BeatUnit::Whole)
+            .with_subdivision(Subdivision::new(8).unwrap());
+        let (mut tx, rx) = RingBuffer::new(16);
+        let state = Arc::new(AtomicPlaybackState::default());
+        let mut proc = AudioProcessor::new(
+            8_000,
+            Tempo::new(400.0).unwrap(),
+            bar,
+            rx,
+            Arc::clone(&state),
+        );
+
+        tx.push(AudioCommand::Start).unwrap();
+        let mut init = vec![0.0_f32; 32];
+        proc.render_interleaved(&mut init, 1);
+
+        let target_mix = MixVolumes {
+            master: 0.4,
+            beat: 0.8,
+            subdivision: 0.5,
+        };
+        tx.push(AudioCommand::ChangeBar {
+            bar,
+            tempo: None,
+            kit: Some(SoundKit::Builtin(BuiltinKit::Digital)),
+            mix: Some(target_mix),
+            generation: 1,
+        })
+        .unwrap();
+
+        // Render a single large 1024-frame callback crossing multiple Bars.
+        let mut block = vec![0.0_f32; 1024];
+        proc.render_interleaved(&mut block, 1);
+
+        assert!(!state.load_snapshot().change_pending);
+        assert_eq!(state.applied_generation(), 1);
+        assert_eq!(proc.mixer.kit().id(), "digital");
+        assert!(proc.pending_kit.is_none());
+        assert!(proc.pending_mix.is_none());
+    }
+
+    #[test]
+    fn engine_preset_reselection_cancellation_and_accent_edit_preserve_state() {
+        let (mut engine, mut proc) =
+            new_engine_processor_pair(48_000, Tempo::new(120.0).unwrap(), Bar::four_four());
+        assert_eq!(engine.status(), AudioStatus::Disconnected);
+        assert_eq!(engine.active_kit().id(), "woodblock");
+
+        engine.start();
+        let mut buf = vec![0.0_f32; 1_024];
+        proc.render_interleaved(&mut buf, 1);
+
+        // 1. Queue Preset A (percussion), then before Bar boundary queue Preset B (also percussion).
+        let bar_34 = Bar::new("3/4".parse().unwrap());
+        let mix_a = MixVolumes {
+            master: 0.5,
+            beat: 1.0,
+            subdivision: 0.5,
+        };
+        let loaded_a = engine
+            .change_bar_with_preset(
+                bar_34,
+                Tempo::new(150.0).unwrap(),
+                Some("percussion"),
+                mix_a,
+            )
+            .unwrap();
+        assert_eq!(loaded_a.unwrap().id(), "percussion");
+        // Committed kit must still be woodblock until Bar boundary!
+        assert_eq!(engine.active_kit().id(), "woodblock");
+
+        let mix_b = MixVolumes {
+            master: 0.8,
+            beat: 1.0,
+            subdivision: 0.7,
+        };
+        let loaded_b = engine
+            .change_bar_with_preset(
+                bar_34,
+                Tempo::new(140.0).unwrap(),
+                Some("percussion"),
+                mix_b,
+            )
+            .unwrap();
+        assert_eq!(
+            loaded_b.unwrap().id(),
+            "percussion",
+            "re-queuing a second Preset with the same pending kit must still send the kit swap"
+        );
+
+        // Advance across the 4/4 Bar boundary (96,000 samples total).
+        let mut rest = vec![0.0_f32; 96_000];
+        proc.render_interleaved(&mut rest, 1);
+        assert_eq!(proc.mixer.kit().id(), "percussion");
+        assert_eq!(proc.scheduler.tempo().bpm(), 140.0);
+
+        // 2. Queue Preset C (digital), then cancel via manual change_bar before Bar boundary.
+        let loaded_c = engine
+            .change_bar_with_preset(
+                Bar::new("5/4".parse().unwrap()),
+                Tempo::new(180.0).unwrap(),
+                Some("digital"),
+                MixVolumes {
+                    master: 0.3,
+                    beat: 1.0,
+                    subdivision: 1.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(loaded_c.unwrap().id(), "digital");
+        // Sync happened inside change_bar_with_preset -> committed kit is now percussion.
+        assert_eq!(engine.active_kit().id(), "percussion");
+
+        let manual_bar = Bar::new("6/8".parse().unwrap());
+        engine.change_bar(manual_bar, None);
+
+        // Cross the Bar boundary -> manual bar applies, cancelled Preset's kit/tempo do NOT.
+        let mut bar_buf = vec![0.0_f32; 96_000];
+        proc.render_interleaved(&mut bar_buf, 1);
+        assert_eq!(proc.scheduler.bar().meter().to_string(), "6/8");
+        assert_eq!(proc.mixer.kit().id(), "percussion");
+        assert_eq!(proc.scheduler.tempo().bpm(), 140.0);
+
+        // Re-selecting Preset C (digital) after cancellation MUST still load and swap to digital!
+        let reloaded_c = engine
+            .change_bar_with_preset(
+                Bar::four_four(),
+                Tempo::new(110.0).unwrap(),
+                Some("digital"),
+                MixVolumes::default(),
+            )
+            .unwrap();
+        assert_eq!(reloaded_c.unwrap().id(), "digital");
+
+        // 3. Editing an Accent while Preset C is pending must preserve digital kit & tempo.
+        engine.set_accent_preserving_pending(1, Accent::Mute);
+        proc.render_interleaved(&mut bar_buf, 1);
+        assert_eq!(proc.mixer.kit().id(), "digital");
+        assert_eq!(proc.scheduler.tempo().bpm(), 110.0);
+        assert_eq!(proc.scheduler.bar().accent_at(1), Accent::Mute);
+    }
+
+    #[test]
+    fn retained_kits_deduplicates_arcs_and_reclaims_retired_custom_kits() {
+        let (mut engine, mut proc) =
+            new_engine_processor_pair(48_000, Tempo::new(120.0).unwrap(), Bar::four_four());
+
+        let custom = Arc::new(SampleKitData {
+            id: "dedup".to_owned(),
+            display_name: "Dedup".to_owned(),
+            sample_rate: 48_000,
+            strong: vec![0.5_f32; 64].into_boxed_slice(),
+            medium: vec![0.3_f32; 64].into_boxed_slice(),
+            soft: vec![0.2_f32; 64].into_boxed_slice(),
+            subdivision: None,
+        });
+
+        // Calling set_kit repeatedly with the same Arc must not push duplicate entries.
+        engine.set_kit(SoundKit::Custom(Arc::clone(&custom)));
+        engine.set_kit(SoundKit::Custom(Arc::clone(&custom)));
+        engine.set_kit(SoundKit::Custom(Arc::clone(&custom)));
+        assert_eq!(engine.retained_kits.len(), 1);
+        assert_eq!(engine.active_kit().id(), "dedup");
+
+        // Process on audio thread, then switch back to built-in kit and drain voices.
+        let mut buf = vec![0.0_f32; 256];
+        proc.render_interleaved(&mut buf, 1);
+        engine.set_kit(SoundKit::Builtin(BuiltinKit::Woodblock));
+        proc.render_interleaved(&mut buf, 1);
+
+        // Drop our local test handle and verify reclaim_retired_kits drops the retired Arc.
+        let weak = Arc::downgrade(&custom);
+        drop(custom);
+        engine.reclaim_retired_kits();
+        assert!(engine.retained_kits.is_empty());
+        assert!(
+            weak.upgrade().is_none(),
+            "retired custom kit Arc leaked in retained_kits"
+        );
+    }
+
+    #[test]
+    fn engine_gain_setters_sanitize_non_finite_values() {
+        let (mut engine, _proc) =
+            new_engine_processor_pair(48_000, Tempo::new(120.0).unwrap(), Bar::four_four());
+        engine.set_master_gain(f32::NAN);
+        engine.set_beat_gain(f32::INFINITY);
+        engine.set_subdivision_gain(f32::NEG_INFINITY);
+        assert_eq!(engine.mix.master, 1.0);
+        assert_eq!(engine.mix.beat, 1.0);
+        assert_eq!(engine.mix.subdivision, 1.0);
     }
 }
