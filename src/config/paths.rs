@@ -16,6 +16,11 @@ pub fn config_dir() -> Option<PathBuf> {
     )
 }
 
+/// Path to the user's `config.toml` file (`<config_dir>/config.toml`).
+pub fn config_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("config.toml")
+}
+
 /// Directory containing custom **Sound Kit** folders (`<config_dir>/kits`).
 pub fn kits_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("kits")
